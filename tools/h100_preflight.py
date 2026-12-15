@@ -1,4 +1,5 @@
 """One-shot LAN diagnostic. No rule writes, registration or polling."""
+
 import asyncio
 import getpass
 import ipaddress
@@ -21,25 +22,41 @@ async def main():
         cookie_jar=aiohttp.CookieJar(unsafe=True),
     ) as session:
         cfg = DeviceConnectConfiguration(
-            host=host, port=80, credentials=AuthCredential(username, password),
-            device_type="SMART.TAPOHUB", encryption_type="klap",
+            host=host,
+            port=80,
+            credentials=AuthCredential(username, password),
+            device_type="SMART.TAPOHUB",
+            encryption_type="klap",
             encryption_version=2,
         )
         hub = await asyncio.wait_for(connect(cfg, session), 20)
         result = await asyncio.wait_for(
-            hub.client.execute_raw_request(TapoRequest(
-                "debug_nbus", {"obj": "action_manager", "method": "debug",
-                               "params": {"method": "rule_content", "index": 0}}
-            )), 15
+            hub.client.execute_raw_request(
+                TapoRequest(
+                    "debug_nbus",
+                    {
+                        "obj": "action_manager",
+                        "method": "debug",
+                        "params": {"method": "rule_content", "index": 0},
+                    },
+                )
+            ),
+            15,
         )
         data = result.get_or_raise()
-        rules = data.get("rule_content_list", [])
-        print(json.dumps({
-            "connected": True,
-            "model": hub.model,
-            "rule_count": len(rules),
-            "snapshot_complete": data.get("sum", len(rules)) == len(rules),
-        }))
+        rules = data.get("rule_content_list")
+        if not isinstance(rules, list):
+            raise ValueError("Rule list unavailable")
+        print(
+            json.dumps(
+                {
+                    "connected": True,
+                    "model": hub.model,
+                    "rule_count": len(rules),
+                    "snapshot_complete": data.get("sum") == len(rules),
+                }
+            )
+        )
 
 
 if __name__ == "__main__":
