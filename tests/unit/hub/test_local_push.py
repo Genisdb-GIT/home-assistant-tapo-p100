@@ -31,7 +31,13 @@ def manager(monkeypatch):
     value = LocalPushManager(
         hass,
         entry,
-        SimpleNamespace(model="H100"),
+        SimpleNamespace(
+            model="H100",
+            children=[
+                SimpleNamespace(model="S200D", device_id="A" * 40),
+                SimpleNamespace(model="S200D", device_id="B" * 40),
+            ],
+        ),
         {"A" * 40, "B" * 40},
         "127.0.0.1",
         18080,

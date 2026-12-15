@@ -230,28 +230,36 @@ def test_s200b_is_never_auto_selected_by_experimental_toggle():
     assert defaults["local_push_device_ids"] == [knob_d]
 
 
-async def test_s200b_options_requires_previously_saved_opt_in(hass):
-    """Toggling experimental support and selecting the S200B are separate steps."""
-    from custom_components.tapo.config_flow import OptionsFlowHandler
+async def test_s200b_is_not_selected_during_initial_setup(hass):
+    """The first setup step must not create rules for a solitary S200B."""
     from custom_components.tapo.hub.local_push import (
         CONF_LOCAL_PUSH_S200B_EXPERIMENTAL,
     )
 
     knob_b = "B" * 40
-    entry = MockConfigEntry(domain=DOMAIN, data=DATA.copy(), version=8)
-    entry.add_to_hass(hass)
-    hass.data[DOMAIN] = {entry.entry_id: SimpleNamespace(
-        device=SimpleNamespace(model="H100"),
-        child_coordinators=[SimpleNamespace(device=SimpleNamespace(
-            model="S200B", device_id=knob_b, nickname="Robot"
-        ))],
-        local_push=None,
-    )}
-    handler = OptionsFlowHandler()
-    handler.hass = hass
-    handler.config_entry = entry
-    assert handler._push_choices() == []
-    hass.config_entries.async_update_entry(
-        entry, data=entry.data | {CONF_LOCAL_PUSH_S200B_EXPERIMENTAL: True}
+    device = SimpleNamespace(
+        model="H100",
+        nickname="Test hub",
+        host=DATA["host"],
+        mac="AA:BB:CC:DD:EE:FE",
+        children=[SimpleNamespace(model="S200B", device_id=knob_b, nickname="Robot")],
     )
-    assert handler._push_choices() == [{"value": knob_b, "label": "Robot (S200B)"}]
+    with (
+        patch.object(TapoConfigFlow, "_async_get_device", AsyncMock(return_value=device)),
+        patch("custom_components.tapo.async_setup_entry", AsyncMock(return_value=True)),
+        patch(
+            "custom_components.tapo.config_flow.async_validate_push",
+            AsyncMock(return_value={}),
+        ),
+    ):
+        result = await hass.config_entries.flow.async_init(
+            DOMAIN, context={"source": config_entries.SOURCE_USER}, data=DATA
+        )
+        assert result["step_id"] == "local_push"
+        assert result["data_schema"]({})["local_push_device_ids"] == []
+        final = await hass.config_entries.flow.async_configure(
+            result["flow_id"], {CONF_LOCAL_PUSH_S200B_EXPERIMENTAL: True}
+        )
+        assert final["type"] == "create_entry"
+        assert final["data"][CONF_LOCAL_PUSH_S200B_EXPERIMENTAL] is True
+        assert final["data"].get("local_push_device_ids", []) == []
