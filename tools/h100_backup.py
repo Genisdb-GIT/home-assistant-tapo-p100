@@ -1,4 +1,5 @@
 """Read-only H100 rule snapshot. Run locally; never upload raw output."""
+
 import asyncio
 import getpass
 import ipaddress
@@ -34,12 +35,16 @@ async def main():
         hub = await asyncio.wait_for(connect(cfg, session), 30)
         result = await asyncio.wait_for(
             hub.client.execute_raw_request(
-                TapoRequest("debug_nbus", {
-                    "obj": "action_manager",
-                    "method": "debug",
-                    "params": {"method": "rule_content", "index": 0},
-                })
-            ), 20
+                TapoRequest(
+                    "debug_nbus",
+                    {
+                        "obj": "action_manager",
+                        "method": "debug",
+                        "params": {"method": "rule_content", "index": 0},
+                    },
+                )
+            ),
+            20,
         )
         data = result.get_or_raise()
         rules = data.get("rule_content_list")
@@ -52,10 +57,25 @@ async def main():
         path = folder / f"h100-rules-{stamp}.json"
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, "w") as stream:
-            json.dump({"timestamp_utc": stamp, "snapshot_complete": complete,
-                       "native_response": data}, stream, indent=2, ensure_ascii=False)
-        print(json.dumps({"saved": str(path), "rule_count": len(rules),
-                          "snapshot_complete": complete}))
+            json.dump(
+                {
+                    "timestamp_utc": stamp,
+                    "snapshot_complete": complete,
+                    "native_response": data,
+                },
+                stream,
+                indent=2,
+                ensure_ascii=False,
+            )
+        print(
+            json.dumps(
+                {
+                    "saved": str(path),
+                    "rule_count": len(rules),
+                    "snapshot_complete": complete,
+                }
+            )
+        )
 
 
 if __name__ == "__main__":
