@@ -470,8 +470,7 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
                 "label": f"{c.device.nickname} ({c.device.model})",
             }
             for c in data.child_coordinators
-            if c.device.model == "S200D"
-            or (allow_s200b and c.device.model == "S200B")
+            if c.device.model == "S200D" or (allow_s200b and c.device.model == "S200B")
         ]
         available = {choice["value"] for choice in choices}
         choices.extend(
