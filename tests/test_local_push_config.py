@@ -217,10 +217,12 @@ def test_s200b_is_never_auto_selected_by_experimental_toggle():
 
     knob_b = "B" * 40
     knob_d = "D" * 40
-    hub = SimpleNamespace(children=[
-        SimpleNamespace(model="S200B", device_id=knob_b, nickname="Robot"),
-        SimpleNamespace(model="S200D", device_id=knob_d, nickname="Dimmer"),
-    ])
+    hub = SimpleNamespace(
+        children=[
+            SimpleNamespace(model="S200B", device_id=knob_b, nickname="Robot"),
+            SimpleNamespace(model="S200D", device_id=knob_d, nickname="Dimmer"),
+        ]
+    )
     assert [c["value"] for c in push_choices(hub)] == [knob_d]
     choices = push_choices(hub, include_s200b=True)
     assert {c["value"] for c in choices} == {knob_b, knob_d}
