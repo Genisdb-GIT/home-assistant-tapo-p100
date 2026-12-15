@@ -777,3 +777,77 @@ async def test_management_connection_preserves_hub_port(
     assert configured._client is client
     # Discovery announcements and the incoming peer filter use an IP, never IP:port.
     assert configured.hub_host == "192.0.2.1"
+
+
+@pytest.mark.parametrize(
+    ("experimental", "selection", "expected"),
+    [
+        (False, None, set()),
+        (True, None, set()),
+        (True, [], set()),
+        (True, ["B" * 40], {"B" * 40}),
+        (False, ["B" * 40], set()),
+    ],
+)
+async def test_h100_s200b_is_fail_closed_without_explicit_selection(
+    hass, monkeypatch, experimental, selection, expected
+):
+    """No S200B event-log polling, even when experimental support is disabled."""
+    from custom_components.tapo.hub.hass_tapo_hub import HassTapoHub
+    from custom_components.tapo.hub.local_push import CONF_LOCAL_PUSH_S200B_EXPERIMENTAL
+
+    child = SimpleNamespace(model="S200B", device_id="B" * 40)
+    hub = SimpleNamespace(model="H100", children=[child])
+    data = {
+        "host": "192.0.2.1",
+        "username": "user",
+        "password": "test-secret",
+        CONF_LOCAL_PUSH_S200B_EXPERIMENTAL: experimental,
+    }
+    if selection is not None:
+        data["local_push_device_ids"] = selection
+    entry = SimpleNamespace(entry_id="test", data=data, async_on_unload=MagicMock())
+    coordinator = SimpleNamespace(device=child)
+    hass.data["tapo"] = {"test": SimpleNamespace(local_push=None)}
+    push = MagicMock()
+    push.async_start = AsyncMock()
+    factory = MagicMock(return_value=push)
+    monkeypatch.setattr(
+        "custom_components.tapo.hub.hass_tapo_hub.LocalPushManager", factory
+    )
+    source_ip = AsyncMock(return_value="127.0.0.1")
+    monkeypatch.setattr(
+        "custom_components.tapo.hub.hass_tapo_hub.async_get_source_ip", source_ip
+    )
+    await HassTapoHub(entry, hub)._async_setup_local_push(hass, [coordinator])
+    assert coordinator._local_push_managed
+    assert coordinator._local_push_selected is bool(expected)
+    if expected:
+        assert factory.call_args.args[3] == expected
+        push.async_start.assert_awaited_once()
+    else:
+        factory.assert_not_called()
+        source_ip.assert_not_called()
+        assert coordinator._local_push is None
+
+
+def test_s200b_does_not_inherit_unverified_s200d_angle_mapping(manager):
+    """S200B native rotation is retained, but its physical degrees are unknown."""
+    manager.device_models = {"A" * 40: "S200B", "B" * 40: "S200D"}
+    manager.legacy_degrees = True
+    manager._on_action({
+        "method": "increase_brightness",
+        "params": {"delta": 17},
+        "action_dedup_id": "LC6abcdef6135TRG011234567",
+    })
+    first = manager.hass.bus.async_fire.call_args.args[1]
+    assert first["signed_amount"] == 17
+    assert first["degrees"] is None
+    manager._on_action({
+        "method": "decrease_brightness",
+        "params": {"delta": 17},
+        "action_dedup_id": "LC6abcdea7182TRG011234567",
+    })
+    second = manager.hass.bus.async_fire.call_args.args[1]
+    assert second["signed_amount"] == -17
+    assert second["degrees"] == -60

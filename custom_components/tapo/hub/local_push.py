@@ -37,6 +37,7 @@ CONF_LOCAL_PUSH_DEVICES = "local_push_device_ids"
 CONF_LOCAL_PUSH_PORT = "local_push_port"
 CONF_LOCAL_PUSH_HOST = "local_push_host"
 CONF_LOCAL_PUSH_LEGACY_DEGREES = "local_push_legacy_degrees"
+CONF_LOCAL_PUSH_S200B_EXPERIMENTAL = "local_push_s200b_experimental"
 DEFAULT_LOCAL_PUSH_PORT = 18080
 EVENT_LOCAL_PUSH = "tapo_local_push"
 DISCOVERY_KEY = "tapo_local_push_discovery"
@@ -110,6 +111,9 @@ class LocalPushManager:
         self.hass, self.entry, self.hub = hass, entry, hub
         self.legacy_degrees = entry.data.get(CONF_LOCAL_PUSH_LEGACY_DEGREES, False)
         self.device_ids = set(device_ids)
+        self.device_models = {
+            child.device_id: child.model for child in getattr(hub, "children", [])
+        }
         self.host, self.port = str(ipaddress.IPv4Address(host)), int(port)
         hub_host, self.hub_port = get_host_port(entry.data["host"])
         self.hub_host = str(ipaddress.IPv4Address(hub_host))
@@ -528,7 +532,13 @@ class LocalPushManager:
                 signed_amount=sign * amount,
             )
             if self.legacy_degrees:
-                degrees = _S200D_DEGREES_BY_DELTA.get(amount)
+                # This lookup has been validated for S200D only. For S200B,
+                # preserve native signed_amount without inventing an angle.
+                degrees = (
+                    _S200D_DEGREES_BY_DELTA.get(amount)
+                    if self.device_models.get(rule["device_id"]) == "S200D"
+                    else None
+                )
                 event["degrees"] = sign * degrees if degrees is not None else None
         self.received_commands += 1
         self.last_received = time.time()

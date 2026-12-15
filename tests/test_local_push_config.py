@@ -206,3 +206,52 @@ async def test_validation_routes_to_hub_ip_without_management_port(hass, hub_add
             == {}
         )
     source_ip.assert_awaited_once_with(hass, target_ip="192.0.2.1")
+
+
+def test_s200b_is_never_auto_selected_by_experimental_toggle():
+    """An explicit second Configure step is required before S200B hub writes."""
+    from custom_components.tapo.config_flow import push_choices, push_schema
+    from custom_components.tapo.hub.local_push import (
+        CONF_LOCAL_PUSH_S200B_EXPERIMENTAL,
+    )
+
+    knob_b = "B" * 40
+    knob_d = "D" * 40
+    hub = SimpleNamespace(children=[
+        SimpleNamespace(model="S200B", device_id=knob_b, nickname="Robot"),
+        SimpleNamespace(model="S200D", device_id=knob_d, nickname="Dimmer"),
+    ])
+    assert [c["value"] for c in push_choices(hub)] == [knob_d]
+    choices = push_choices(hub, include_s200b=True)
+    assert {c["value"] for c in choices} == {knob_b, knob_d}
+    data = {CONF_LOCAL_PUSH_S200B_EXPERIMENTAL: True}
+    defaults = push_schema(data, choices)({})
+    assert defaults[CONF_LOCAL_PUSH_S200B_EXPERIMENTAL] is True
+    assert defaults["local_push_device_ids"] == [knob_d]
+
+
+async def test_s200b_options_requires_previously_saved_opt_in(hass):
+    """Toggling experimental support and selecting the S200B are separate steps."""
+    from custom_components.tapo.config_flow import OptionsFlowHandler
+    from custom_components.tapo.hub.local_push import (
+        CONF_LOCAL_PUSH_S200B_EXPERIMENTAL,
+    )
+
+    knob_b = "B" * 40
+    entry = MockConfigEntry(domain=DOMAIN, data=DATA.copy(), version=8)
+    entry.add_to_hass(hass)
+    hass.data[DOMAIN] = {entry.entry_id: SimpleNamespace(
+        device=SimpleNamespace(model="H100"),
+        child_coordinators=[SimpleNamespace(device=SimpleNamespace(
+            model="S200B", device_id=knob_b, nickname="Robot"
+        ))],
+        local_push=None,
+    )}
+    handler = OptionsFlowHandler()
+    handler.hass = hass
+    handler.config_entry = entry
+    assert handler._push_choices() == []
+    hass.config_entries.async_update_entry(
+        entry, data=entry.data | {CONF_LOCAL_PUSH_S200B_EXPERIMENTAL: True}
+    )
+    assert handler._push_choices() == [{"value": knob_b, "label": "Robot (S200B)"}]
