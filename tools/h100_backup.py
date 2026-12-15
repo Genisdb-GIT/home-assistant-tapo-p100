@@ -1,11 +1,11 @@
 """Read-only H100 rule snapshot. Run locally; never upload raw output."""
 
 import asyncio
+from datetime import datetime, timezone
 import getpass
 import ipaddress
 import json
 import os
-from datetime import datetime, timezone
 from pathlib import Path
 
 import aiohttp
