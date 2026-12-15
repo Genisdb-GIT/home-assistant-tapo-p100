@@ -247,7 +247,9 @@ async def test_s200b_is_not_selected_during_initial_setup(hass):
         children=[SimpleNamespace(model="S200B", device_id=knob_b, nickname="Robot")],
     )
     with (
-        patch.object(TapoConfigFlow, "_async_get_device", AsyncMock(return_value=device)),
+        patch.object(
+            TapoConfigFlow, "_async_get_device", AsyncMock(return_value=device)
+        ),
         patch("custom_components.tapo.async_setup_entry", AsyncMock(return_value=True)),
         patch(
             "custom_components.tapo.config_flow.async_validate_push",
