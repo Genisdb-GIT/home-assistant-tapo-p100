@@ -841,19 +841,23 @@ def test_s200b_does_not_inherit_unverified_s200d_angle_mapping(manager):
     """S200B native rotation is retained, but its physical degrees are unknown."""
     manager.device_models = {"A" * 40: "S200B", "B" * 40: "S200D"}
     manager.legacy_degrees = True
-    manager._on_action({
-        "method": "increase_brightness",
-        "params": {"delta": 17},
-        "action_dedup_id": "LC6abcdef6135TRG011234567",
-    })
+    manager._on_action(
+        {
+            "method": "increase_brightness",
+            "params": {"delta": 17},
+            "action_dedup_id": "LC6abcdef6135TRG011234567",
+        }
+    )
     first = manager.hass.bus.async_fire.call_args.args[1]
     assert first["signed_amount"] == 17
     assert first["degrees"] is None
-    manager._on_action({
-        "method": "decrease_brightness",
-        "params": {"delta": 17},
-        "action_dedup_id": "LC6abcdea7182TRG011234567",
-    })
+    manager._on_action(
+        {
+            "method": "decrease_brightness",
+            "params": {"delta": 17},
+            "action_dedup_id": "LC6abcdea7182TRG011234567",
+        }
+    )
     second = manager.hass.bus.async_fire.call_args.args[1]
     assert second["signed_amount"] == -17
     assert second["degrees"] == -60
