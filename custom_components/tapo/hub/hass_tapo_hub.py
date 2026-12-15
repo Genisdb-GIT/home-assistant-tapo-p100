@@ -25,8 +25,8 @@ from custom_components.tapo.hub.local_push import (
     CONF_LOCAL_PUSH_DEVICES,
     CONF_LOCAL_PUSH_HOST,
     CONF_LOCAL_PUSH_PORT,
-    DEFAULT_LOCAL_PUSH_PORT,
     CONF_LOCAL_PUSH_S200B_EXPERIMENTAL,
+    DEFAULT_LOCAL_PUSH_PORT,
     LocalPushManager,
 )
 from custom_components.tapo.hub.local_push_repairs import async_set_push_issue
