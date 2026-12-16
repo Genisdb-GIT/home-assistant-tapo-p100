@@ -7,13 +7,20 @@ import json
 from pathlib import Path
 import socket
 import sys
+import unicodedata
 
 import aiohttp
 from plugp100.api.requests.tapo_request import TapoRequest
 from plugp100.common.credentials import AuthCredential
 from plugp100.devices.factory import DeviceConnectConfiguration, connect
 
-from s200b_read_events import normalize
+
+def normalize(value):
+    return "".join(
+        char
+        for char in unicodedata.normalize("NFKD", value.casefold())
+        if not unicodedata.combining(char)
+    ).strip()
 
 
 def rule_index(data):
