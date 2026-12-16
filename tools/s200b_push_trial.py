@@ -114,7 +114,9 @@ async def query(client, method, params):
 
 
 async def snapshot(client):
-    return rule_index(await query(client, "debug", {"method": "rule_content", "index": 0}))
+    return rule_index(
+        await query(client, "debug", {"method": "rule_content", "index": 0})
+    )
 
 
 async def registered(client, receiver_id):
@@ -243,9 +245,7 @@ async def trial(client, host, source, username, password, selected, original, jo
             check_original(current, original, rules)
             if rule["id"] in current:
                 raise RuntimeError("Rule ID conflict")
-            await query(
-                client, "update_rule", rule_input(rule, receiver_id, False, 1)
-            )
+            await query(client, "update_rule", rule_input(rule, receiver_id, False, 1))
             current = await snapshot(client)
             check_original(current, original, rules)
             native = current.get(rule["id"], {})
@@ -288,7 +288,9 @@ async def trial(client, host, source, username, password, selected, original, jo
                     if not owned(rule, native, receiver_id):
                         print("WARNING: unverified trial rule retained", flush=True)
                         continue
-                    await query(client, "delete_rule", {"delete_list": [{"id": rule["id"]}]})
+                    await query(
+                        client, "delete_rule", {"delete_list": [{"id": rule["id"]}]}
+                    )
                     current = await snapshot(client)
                 current = await snapshot(client)
                 rules_restored = current == original
@@ -365,9 +367,13 @@ async def main():
         if len(matches) != 1:
             raise ValueError("Expected exactly one matching S200B")
         info = (
-            await asyncio.wait_for(client.execute_raw_request(TapoRequest.get_device_info()), 30)
+            await asyncio.wait_for(
+                client.execute_raw_request(TapoRequest.get_device_info()), 30
+            )
         ).get_or_raise()
-        if info.get("model") != "H100" or not info.get("fw_ver", "").startswith("1.7.10 Build 260725"):
+        if info.get("model") != "H100" or not info.get("fw_ver", "").startswith(
+            "1.7.10 Build 260725"
+        ):
             raise ValueError("Unverified hub firmware")
         if not matches[0].firmware_version.startswith("1.13.0"):
             raise ValueError("Unverified button firmware")
