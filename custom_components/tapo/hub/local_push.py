@@ -571,7 +571,8 @@ class LocalPushManager:
 
         if rules:
             if (
-                len(rules) != len(_S200B_GESTURES)
+                self._state.get("s200b_hub_id") != self.hub.device_id
+                or len(rules) != len(_S200B_GESTURES)
                 or {r["gesture"] for r in rules} != set(_S200B_GESTURES)
                 or any(r["device_id"] != device_id for r in rules)
                 or len({r["id"][-5:] for r in rules}) != len(rules)
@@ -625,6 +626,8 @@ class LocalPushManager:
         # Persist an interruption latch before the first write. Neither restart
         # nor unload may automatically repair/delete a partially provisioned set.
         self._state["rules"] = planned
+        self._state["s200b_hub_id"] = self.hub.device_id
+        self._state["s200b_original_rules"] = deepcopy(native)
         self._state["s200b_managed"] = True
         self._state["s200b_provisioning"] = True
         await self._store.async_save(deepcopy(self._state))
