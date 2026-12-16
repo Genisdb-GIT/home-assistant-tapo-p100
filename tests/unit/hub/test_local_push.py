@@ -874,9 +874,7 @@ def s200b_manager(manager):
 def s200b_native_simulator(s200b_manager):
     manager = s200b_manager
     fixtures = json.loads((FIXTURES / "h100_native_rules.json").read_text())
-    original = {
-        "alarm-rule": {"id": "alarm-rule", "enabled": False, "version": 4}
-    }
+    original = {"alarm-rule": {"id": "alarm-rule", "enabled": False, "version": 4}}
     native = deepcopy(original)
     writes = []
 
@@ -898,9 +896,7 @@ def s200b_native_simulator(s200b_manager):
         value.update(
             id=identifier, version=params["version"], enabled=params["enabled"]
         )
-        value["trigger_team_list"][0]["event_list"][0]["device_id"] = rule[
-            "device_id"
-        ]
+        value["trigger_team_list"][0]["event_list"][0]["device_id"] = rule["device_id"]
         native[identifier] = value
         writes.append(deepcopy(params))
         return {}
@@ -1007,7 +1003,9 @@ async def test_s200b_ownership_cannot_be_reused_by_s200d(s200b_manager):
         {"sum": 2, "rule_content_list": [{"id": "alarm"}, {"id": "alarm"}]},
     ],
 )
-async def test_native_snapshot_rejects_missing_count_or_duplicate_ids(manager, response):
+async def test_native_snapshot_rejects_missing_count_or_duplicate_ids(
+    manager, response
+):
     manager._query = AsyncMock(return_value=response)
     with pytest.raises(RuntimeError):
         await manager._native_rules()
