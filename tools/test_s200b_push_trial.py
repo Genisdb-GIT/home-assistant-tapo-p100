@@ -338,7 +338,9 @@ class TrialSafetyTests(unittest.IsolatedAsyncioTestCase):
                         await trial.run_trial(*args)
                     self.assertTrue(journal.exists())
                     self.assertEqual(len(self.hub.writes), 1)
-                    self.assertEqual(self.hub.rules["alarm-rule"], self.hub.original["alarm-rule"])
+                    self.assertEqual(
+                        self.hub.rules["alarm-rule"], self.hub.original["alarm-rule"]
+                    )
                     self.assertEqual(self.hub.receivers, {OTHER, RECEIVER})
                     return
                 await trial.run_trial(*args)
