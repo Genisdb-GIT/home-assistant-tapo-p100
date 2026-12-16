@@ -33,6 +33,8 @@ GESTURES = {
     "left": ("rotation", "decreaseBrightness", "decrease_brightness"),
     "right": ("rotation", "increaseBrightness", "increase_brightness"),
 }
+
+
 class TrialWriteUncertain(RuntimeError):
     """A mutation may have reached the hub; require explicit recovery."""
 
@@ -208,8 +210,7 @@ def validate_plan(rules, original, receiver_id):
             for event in team.get("event_list", [])
         ]
         targets = [
-            action.get("device_id")
-            for action in native.get("action_setting_list", [])
+            action.get("device_id") for action in native.get("action_setting_list", [])
         ]
         if protected.intersection(sources + targets):
             raise ValueError("Trial source or receiver already used by original rule")
@@ -414,10 +415,9 @@ async def run_trial(
             check_receivers(first_receivers, original_receivers, receiver_id)
             await asyncio.sleep(10)
             confirmed = await snapshot(client)
-            if (
-                backup_digest(current) != backup_digest(confirmed)
-                or first_receivers != await registered_ids(client)
-            ):
+            if backup_digest(current) != backup_digest(
+                confirmed
+            ) or first_receivers != await registered_ids(client):
                 raise RuntimeError("Recovery state is not stable; no writes")
             present = [rule for rule in rules if rule["id"] in current]
             if len(present) > 1 or any(
