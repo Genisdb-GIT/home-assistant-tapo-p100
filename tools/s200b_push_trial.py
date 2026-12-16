@@ -33,6 +33,10 @@ GESTURES = {
     "left": ("rotation", "decreaseBrightness", "decrease_brightness"),
     "right": ("rotation", "increaseBrightness", "increase_brightness"),
 }
+class TrialWriteUncertain(RuntimeError):
+    """A mutation may have reached the hub; require explicit recovery."""
+
+
 PERIOD = {
     "period_type": 0,
     "days_of_week": 127,
@@ -196,6 +200,19 @@ def validate_plan(rules, original, receiver_id):
         devices.add(device_id)
     if len(devices) != 1:
         raise ValueError("Trial must target exactly one button")
+    protected = devices | {receiver_id}
+    for native in original.values():
+        sources = [
+            event.get("device_id")
+            for team in native.get("trigger_team_list", [])
+            for event in team.get("event_list", [])
+        ]
+        targets = [
+            action.get("device_id")
+            for action in native.get("action_setting_list", [])
+        ]
+        if protected.intersection(sources + targets):
+            raise ValueError("Trial source or receiver already used by original rule")
 
 
 def sync_directory(path):
@@ -248,35 +265,29 @@ async def guarded_mutation(client, original, rule, receiver_id, method):
             enabled = None
     else:
         raise ValueError("Unknown mutation")
-    uncertain = False
     try:
         await query(client, operation, params)
-    except Exception as error:
-        uncertain = True
+        after = await snapshot(client)
+        check_original(after, original, [rule])
+        current = after.get(validate_id)
+        if method == "delete":
+            if current is not None:
+                raise RuntimeError("Trial rule deletion not verified")
+        elif (
+            current is None
+            or not owned(rule, current, receiver_id)
+            or current.get("enabled") is not enabled
+        ):
+            raise RuntimeError("Trial rule write not verified")
+    except (Exception, asyncio.CancelledError) as error:
+        # Even a successful HTTP response is insufficient if read-back fails.
+        # Do not issue another mutation, including in finally. Preserve the
+        # journal for an explicit, independently verified recovery.
         print(
             json.dumps({"uncertain_write": method, "error_type": type(error).__name__}),
             flush=True,
         )
-    # A missing response does not imply a failed write. Read back once and
-    # never send the same write again automatically.
-    after = await snapshot(client)
-    check_original(after, original, [rule])
-    if uncertain:
-        await asyncio.sleep(2)
-        confirmed = await snapshot(client)
-        if backup_digest(confirmed) != backup_digest(after):
-            raise RuntimeError("Unstable state after uncertain write")
-        after = confirmed
-    current = after.get(validate_id)
-    if method == "delete":
-        if current is not None:
-            raise RuntimeError("Trial rule deletion not verified")
-    elif (
-        current is None
-        or not owned(rule, current, receiver_id)
-        or current.get("enabled") is not enabled
-    ):
-        raise RuntimeError("Trial rule write not verified")
+        raise TrialWriteUncertain(method) from error
     return after
 
 
@@ -374,6 +385,7 @@ async def run_trial(
     responder = None
     journal_ready = recover
     cleanup_ok = False
+    uncertain_write = False
 
     def announce(withdraw=False):
         value = dict(discovery)
@@ -398,6 +410,15 @@ async def run_trial(
         current = await snapshot(client)
         check_original(current, original, rules if recover else [])
         if recover:
+            first_receivers = await registered_ids(client)
+            check_receivers(first_receivers, original_receivers, receiver_id)
+            await asyncio.sleep(10)
+            confirmed = await snapshot(client)
+            if (
+                backup_digest(current) != backup_digest(confirmed)
+                or first_receivers != await registered_ids(client)
+            ):
+                raise RuntimeError("Recovery state is not stable; no writes")
             present = [rule for rule in rules if rule["id"] in current]
             if len(present) > 1 or any(
                 not owned(rule, current[rule["id"]], receiver_id) for rule in present
@@ -445,9 +466,12 @@ async def run_trial(
                     print(json.dumps({"no_push_received": gesture}), flush=True)
                     break
             print(json.dumps({"push_results": report}), flush=True)
+    except TrialWriteUncertain:
+        uncertain_write = True
+        raise
     finally:
         active_gesture = None
-        if journal_ready and transport is not None:
+        if journal_ready and transport is not None and not uncertain_write:
             rules_restored = False
             receiver_removed = False
             try:
@@ -486,6 +510,11 @@ async def run_trial(
                         "cleanup_ok": cleanup_ok,
                     }
                 ),
+                flush=True,
+            )
+        elif uncertain_write:
+            print(
+                json.dumps({"cleanup_ok": False, "recovery_required": True}),
                 flush=True,
             )
         elif not journal_ready:
@@ -558,8 +587,8 @@ async def main_locked(backup_path, journal, recover):
                 client.execute_raw_request(TapoRequest.get_device_info()), 30
             )
         ).get_or_raise()
-        if info.get("model") != "H100" or not info.get("fw_ver", "").startswith(
-            "1.7.10 Build 260725"
+        if info.get("model") != "H100" or info.get("fw_ver") != (
+            "1.7.10 Build 260725 Rel.042335"
         ):
             raise ValueError("Unverified hub firmware")
         hub_id = info["device_id"]
@@ -586,7 +615,7 @@ async def main_locked(backup_path, journal, recover):
             ]
             if len(matches) != 1:
                 raise ValueError("Expected exactly one matching S200B")
-            if not matches[0].firmware_version.startswith("1.13.0"):
+            if matches[0].firmware_version != "1.13.0 Build 250226 Rel.134253":
                 raise ValueError("Unverified button firmware")
             if backup_digest(await snapshot(client)) != backup_digest(original):
                 raise RuntimeError("Rules differ from original backup")
@@ -607,6 +636,8 @@ async def main_locked(backup_path, journal, recover):
                 "rules": make_rules(matches[0].device_id, original),
                 "original_receivers": sorted(await registered_ids(client)),
             }
+            if plan["receiver_id"] in {child.device_id.upper() for child in children}:
+                raise RuntimeError("Receiver ID conflicts with a paired device")
             validate_journal(plan, str(host), source, hub_id, original)
             print(
                 "Temporary receiver, at most ONE new rule at a time; no Dreame commands."
