@@ -195,7 +195,9 @@ class LocalPushManager:
         self._state.setdefault("receiver_id", secrets.token_hex(20).upper())
         self._state.setdefault("rules", [])
         if self._state.get("s200b_managed") and not self._experimental_s200b:
-            raise RuntimeError("S200B ownership requires manual removal before changing selection")
+            raise RuntimeError(
+                "S200B ownership requires manual removal before changing selection"
+            )
         if self._experimental_s200b:
             children = [
                 child
@@ -324,7 +326,9 @@ class LocalPushManager:
         while not self._stop.is_set():
             try:
                 if self._state.get("s200b_provisioning"):
-                    raise RuntimeError("Interrupted S200B provisioning; manual review required")
+                    raise RuntimeError(
+                        "Interrupted S200B provisioning; manual review required"
+                    )
                 if not self.listening:
                     await self._async_bind()
                 self._announce()
@@ -481,7 +485,9 @@ class LocalPushManager:
 
     async def _async_reconcile_rules(self):
         if self._state.get("s200b_managed") and not self._experimental_s200b:
-            raise RuntimeError("S200B ownership requires manual removal before changing selection")
+            raise RuntimeError(
+                "S200B ownership requires manual removal before changing selection"
+            )
         if self._experimental_s200b:
             await self._async_reconcile_s200b()
             return
@@ -556,7 +562,9 @@ class LocalPushManager:
         if self._state.get("s200b_provisioning"):
             raise RuntimeError("Interrupted S200B provisioning; manual review required")
         if len(self.device_ids) != 1:
-            raise RuntimeError("S200B provisioning requires exactly one selected button")
+            raise RuntimeError(
+                "S200B provisioning requires exactly one selected button"
+            )
         device_id = next(iter(self.device_ids))
         native = await self._native_rules()
         rules = self._state["rules"]
@@ -576,12 +584,13 @@ class LocalPushManager:
                     or current.get("enabled") is not True
                     or not self._owns_native_rule(rule, current)
                     or any(
-                        identifier != rule["id"]
-                        and identifier[-5:] == rule["id"][-5:]
+                        identifier != rule["id"] and identifier[-5:] == rule["id"][-5:]
                         for identifier in native
                     )
                 ):
-                    raise RuntimeError("S200B rule missing or changed; manual review required")
+                    raise RuntimeError(
+                        "S200B rule missing or changed; manual review required"
+                    )
             self._routes = {r["id"][-5:]: r for r in rules}
             return
 
