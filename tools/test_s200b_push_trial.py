@@ -99,15 +99,11 @@ class FakeHub:
             result = {}
         else:
             raise AssertionError(f"Unexpected operation: {method}")
-        return SimpleNamespace(
-            get_or_raise=lambda: SimpleNamespace(result=result)
-        )
+        return SimpleNamespace(get_or_raise=lambda: SimpleNamespace(result=result))
 
     @property
     def writes(self):
-        return [
-            op for op in self.operations if op[0] in {"update_rule", "delete_rule"}
-        ]
+        return [op for op in self.operations if op[0] in {"update_rule", "delete_rule"}]
 
 
 class TrialSafetyTests(unittest.IsolatedAsyncioTestCase):
@@ -233,9 +229,7 @@ class TrialSafetyTests(unittest.IsolatedAsyncioTestCase):
             "rules": self.hub.plan,
             "original_receivers": [OTHER],
         }
-        trial.validate_journal(
-            plan, "192.0.2.1", "192.0.2.2", "hub", self.hub.original
-        )
+        trial.validate_journal(plan, "192.0.2.1", "192.0.2.2", "hub", self.hub.original)
         with self.assertRaises(ValueError):
             trial.validate_journal(
                 plan, "192.0.2.1", "192.0.2.2", "different", self.hub.original
@@ -256,9 +250,7 @@ class TrialSafetyTests(unittest.IsolatedAsyncioTestCase):
         def receiver_factory(*args, **kwargs):
             nonlocal callback
             callback = kwargs["on_action"]
-            return SimpleNamespace(
-                mac="02:00:00:00:00:00", application=lambda: None
-            )
+            return SimpleNamespace(mac="02:00:00:00:00:00", application=lambda: None)
 
         def packet_sent(packet, _address):
             message = json.loads(packet[16:])["result"]
