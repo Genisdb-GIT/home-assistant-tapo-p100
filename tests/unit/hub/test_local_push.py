@@ -868,6 +868,34 @@ def s200b_manager(manager):
     manager.device_ids = {"A" * 40}
     manager.device_models = {"A" * 40: "S200B"}
     manager.hub.device_id = "C" * 40
+    manager._store.async_load = AsyncMock(
+        side_effect=lambda: deepcopy(manager._store.async_save.call_args.args[0])
+    )
+    manager._registered = AsyncMock(return_value=True)
+    manager._client = MagicMock()
+    manager._client.execute_raw_request = AsyncMock()
+    manager._client.execute_raw_request.return_value = MagicMock()
+    manager._client.execute_raw_request.return_value.get_or_raise.return_value = {
+        "device_id": manager.hub.device_id,
+        "model": "H100",
+        "fw_ver": "1.7.10 Build 260725 Rel.042335",
+    }
+    manager._client.get_child_device_list = AsyncMock(return_value=MagicMock())
+    manager._client.get_child_device_list.return_value.get_or_raise.return_value = (
+        SimpleNamespace(
+            sum=1,
+            start_index=0,
+            child_device_list=[
+                {
+                    "device_id": "A" * 40,
+                    "model": "S200B",
+                    "fw_ver": "1.13.0 Build 250226 Rel.134253",
+                    "parent_device_id": manager.hub.device_id,
+                }
+            ],
+        )
+    )
+
     return manager
 
 
@@ -1012,3 +1040,94 @@ async def test_native_snapshot_rejects_missing_count_or_duplicate_ids(
     manager._query = AsyncMock(return_value=response)
     with pytest.raises(RuntimeError):
         await manager._native_rules()
+
+
+@pytest.mark.parametrize(
+    "fault", ["empty_plan", "lost_marker", "missing_baseline", "changed_hub"]
+)
+async def test_s200b_damaged_store_never_reprovisions(
+    s200b_manager, s200b_native_simulator, fault
+):
+    manager = s200b_manager
+    native, original, writes, _ = s200b_native_simulator
+    await manager._reconcile()
+    native.clear()
+    native.update(original)
+    if fault == "empty_plan":
+        manager._state["rules"] = []
+    elif fault == "lost_marker":
+        del manager._state["s200b_managed"]
+    elif fault == "missing_baseline":
+        del manager._state["s200b_original_rules"]
+    else:
+        manager.hub.device_id = "D" * 40
+    with pytest.raises((RuntimeError, KeyError)):
+        await manager._reconcile()
+    assert len(writes) == 6
+    assert not manager._routes
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "store",
+        "receiver",
+        "endpoint",
+        "empty_snapshot",
+        "bad_reply",
+        "version",
+        "bool_to_int",
+    ],
+)
+async def test_s200b_guarded_provisioning(s200b_manager, s200b_native_simulator, fault):
+    manager = s200b_manager
+    native, _, writes, query = s200b_native_simulator
+    if fault == "store":
+        manager._store.async_load = AsyncMock(return_value=None)
+    elif fault == "receiver":
+        manager._registered.return_value = False
+    elif fault == "endpoint":
+        manager._client.execute_raw_request.return_value.get_or_raise.return_value[
+            "device_id"
+        ] = "D" * 40
+    elif fault == "empty_snapshot":
+        native.clear()
+    else:
+
+        async def changed(obj, method, params):
+            result = await query(obj, method, params)
+            if method == "update_rule":
+                if fault == "bad_reply":
+                    return {"error_code": -1}
+                if fault == "version":
+                    native[params["smartPk"]["id"]]["version"] = 3
+                else:
+                    native["alarm-rule"]["enabled"] = 0
+            return result
+
+        manager._query = AsyncMock(side_effect=changed)
+    for _ in range(2):
+        with pytest.raises(RuntimeError):
+            await manager._reconcile()
+    assert len(writes) == int(fault in {"bad_reply", "version", "bool_to_int"})
+    assert not manager._routes
+
+
+@pytest.mark.parametrize("devices", [None, ["F" * 40, "f" * 40], [{}, "F" * 40]])
+async def test_s200b_ambiguous_receiver_list(manager, devices):
+    manager._query = AsyncMock(return_value={"device_list": devices})
+    with pytest.raises(RuntimeError):
+        await manager._registered()
+
+
+async def test_s200b_receiver_lost_after_first_write(
+    s200b_manager, s200b_native_simulator
+):
+    manager = s200b_manager
+    native, original, writes, _ = s200b_native_simulator
+    manager._registered.side_effect = [True, False]
+    with pytest.raises(RuntimeError, match="Receiver"):
+        await manager._reconcile()
+    assert len(writes) == 1
+    assert native["alarm-rule"] == original["alarm-rule"]
+    assert manager._state["s200b_provisioning"] is True

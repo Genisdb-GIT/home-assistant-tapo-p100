@@ -390,5 +390,211 @@ class TrialSafetyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.hub.writes), 9)
 
 
+remove = importlib.import_module("s200b_remove")
+
+
+class PermanentRemovalTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.hub = FakeHub()
+        self.client = self.hub.client
+        self.info = {
+            "device_id": "C" * 40,
+            "model": "H100",
+            "fw_ver": "1.7.10 Build 260725 Rel.042335",
+        }
+        self.child = {
+            "device_id": BUTTON,
+            "parent_device_id": "C" * 40,
+            "model": "S200B",
+            "fw_ver": "1.13.0 Build 250226 Rel.134253",
+        }
+        self.page = SimpleNamespace(
+            start_index=0, sum=1, child_device_list=[self.child]
+        )
+        self.client.execute_raw_request = AsyncMock(
+            return_value=SimpleNamespace(get_or_raise=lambda: self.info)
+        )
+        self.client.get_child_device_list = AsyncMock(
+            return_value=SimpleNamespace(get_or_raise=lambda: self.page)
+        )
+        self.plan = [
+            {"gesture": g, "device_id": BUTTON, "id": f"H123456{i}"}
+            for i, g in enumerate(("single_click", "positive", "negative"))
+        ]
+        self.state = {
+            "receiver_id": RECEIVER,
+            "rules": self.plan,
+            "s200b_managed": True,
+            "s200b_provisioning": False,
+            "s200b_hub_id": "C" * 40,
+            "s200b_original_rules": deepcopy(self.hub.original),
+        }
+        for rule, fixture in zip(self.plan, FIXTURES):
+            self.hub.rules[rule["id"]] = dict(deepcopy(fixture), id=rule["id"])
+        self.first = self.hub.rules[self.plan[0]["id"]]
+
+    async def uninstall(self, answer="ELIMINAR"):
+        with patch("builtins.input", return_value=answer):
+            await remove.inspect_rules(self.client, self.state, True)
+
+    def test_store_wrapper_and_duplicate_keys(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "tapo.local_push.example"
+            store = {"key": path.name, "version": 1, "data": self.state}
+            path.write_text(json.dumps(store))
+            self.assertEqual(remove.load_store(path), self.state)
+            for raw in (
+                json.dumps(self.state),
+                json.dumps(dict(store, key="other")),
+                json.dumps(dict(store, version=True)),
+                '{"version": 1,' + json.dumps(store)[1:],
+            ):
+                path.write_text(raw)
+                with self.assertRaises((ValueError, KeyError)):
+                    remove.load_store(path)
+
+    async def test_default_and_wrong_confirmation_never_write(self):
+        with patch("builtins.input", side_effect=AssertionError):
+            await remove.inspect_rules(self.client, self.state)
+        for answer in ("", "eliminar", "ELIMINAR ", "yes"):
+            await self.uninstall(answer)
+        self.assertFalse(self.hub.writes)
+
+    async def test_delete_verified_ids_once_then_noop(self):
+        self.first["action_setting_list"][0]["trigger_time"] = 1797427425
+        await self.uninstall()
+        with patch("builtins.input", side_effect=AssertionError):
+            await remove.inspect_rules(self.client, self.state, True)
+        self.assertEqual(
+            self.hub.writes,
+            [("delete_rule", {"delete_list": [{"id": r["id"]}]}, 0) for r in self.plan],
+        )
+        self.assertEqual(self.hub.rules, self.hub.original)
+
+    async def test_every_interrupted_provisioning_boundary(self):
+        full = deepcopy(self.hub.rules)
+        self.state["s200b_provisioning"] = True
+        for writes in range(7):
+            with self.subTest(writes=writes):
+                self.hub.operations.clear()
+                self.hub.rules = deepcopy(self.hub.original)
+                for i, rule in enumerate(self.plan):
+                    if writes > 2 * i:
+                        key = rule["id"]
+                        enabled = writes > 2 * i + 1
+                        self.hub.rules[key] = dict(
+                            full[key], version=2 if enabled else 1, enabled=enabled
+                        )
+                await self.uninstall()
+                self.assertEqual(len(self.hub.writes), (writes + 1) // 2)
+                self.assertEqual(self.hub.rules, self.hub.original)
+
+    async def test_invalid_identity_store_or_snapshot_never_writes(self):
+        last = self.hub.rules[self.plan[-1]["id"]]
+        for target, change in [
+            (self.info, {"device_id": OTHER}),
+            (self.info, {"fw_ver": "unknown"}),
+            (self.info, {"model": "H200"}),
+            (self.child, {"parent_device_id": OTHER}),
+            (self.child, {"device_id": OTHER}),
+            (self.child, {"model": "S200D"}),
+            (self.child, {"fw_ver": "unknown"}),
+            (self.state, {"receiver_id": BUTTON}),
+            (self.state, {"receiver_id": OTHER}),
+            (self.state, {"s200b_managed": 1}),
+            (self.state, {"s200b_provisioning": 0}),
+            (self.state, {"s200b_original_rules": {}}),
+            (self.state, {"rules": self.plan[:2]}),
+            (self.plan[1], {"device_id": OTHER}),
+            (self.plan[1], {"id": "H0034560"}),
+            (self.plan[1], {"gesture": "negative"}),
+            (self.hub.rules, {"foreign": {"id": "foreign"}}),
+            (self.hub.rules["alarm-rule"], {"enabled": True}),
+            (self.hub.rules["alarm-rule"], {"enabled": 0}),
+            (last, {"version": 3}),
+            (last, {"version": 1, "enabled": False}),
+            (last, {"enabled": 1}),
+            (last, {"extra": False}),
+            (last, {"condition": False}),
+            (last["action_setting_list"][0], {"device_id": OTHER}),
+            (last["action_setting_list"][0], {"trigger_time": True}),
+            (last["action_setting_list"][0]["service"], {"params": {"unexpected": 1}}),
+            (last["trigger_team_list"][0]["event_list"][0], {"param_list": []}),
+            (last["trigger_team_list"][0]["event_list"][0], {"device_id": OTHER}),
+        ]:
+            with (
+                self.subTest(change=change),
+                patch.dict(target, change),
+                self.assertRaises((ValueError, RuntimeError)),
+            ):
+                await self.uninstall()
+        self.hub.incomplete = True
+        with self.assertRaises(ValueError):
+            await self.uninstall()
+        self.assertFalse(self.hub.writes)
+
+    async def test_paired_receiver_and_incomplete_children_block_removal(self):
+        self.page.child_device_list.append({"device_id": RECEIVER})
+        for self.page.sum in (1, 2):
+            with self.assertRaises(RuntimeError):
+                await self.uninstall()
+        self.assertFalse(self.hub.writes)
+
+    async def test_pre_write_drift_cancels(self):
+        def confirm(prompt):
+            self.hub.rules["alarm-rule"]["version"] += 1
+            return "ELIMINAR"
+
+        with (
+            patch("builtins.input", side_effect=confirm),
+            self.assertRaises(RuntimeError),
+        ):
+            await remove.inspect_rules(self.client, self.state, True)
+        self.assertFalse(self.hub.writes)
+
+    async def test_timeout_never_retries_manual_rerun_checks_remaining(self):
+        for fault in ("before", "after"):
+            self.hub.fail_next_write = fault
+            count = len(self.hub.writes)
+            with self.assertRaises(TimeoutError):
+                await self.uninstall()
+            self.assertEqual(len(self.hub.writes), count + 1)
+        await self.uninstall()
+        self.assertEqual(len(self.hub.writes), 4)
+        self.assertEqual(self.hub.rules, self.hub.original)
+
+    async def test_uncertain_reply_and_post_write_drift_stop_immediately(self):
+        original = deepcopy(self.hub.rules)
+
+        async def send(request, retry):
+            result = await self.hub.send(request, retry)
+            if request.params["method"] == "delete_rule":
+                if fault == "reply":
+                    return SimpleNamespace(
+                        get_or_raise=lambda: SimpleNamespace(result=None)
+                    )
+                if fault == "receiver":
+                    self.hub.receivers.add(RECEIVER)
+                elif fault == "read":
+                    self.hub.incomplete = True
+                elif fault == "ignored":
+                    self.hub.rules = deepcopy(original)
+                else:
+                    self.hub.rules["alarm-rule"]["version"] += 1
+            return result
+
+        self.client.protocol.send_request.side_effect = send
+        for fault in ("reply", "receiver", "read", "ignored", "alarm"):
+            self.hub.rules = deepcopy(original)
+            self.hub.operations.clear()
+            self.hub.incomplete = False
+            with (
+                self.subTest(fault=fault),
+                self.assertRaises((ValueError, RuntimeError)),
+            ):
+                await self.uninstall()
+            self.assertEqual(len(self.hub.writes), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

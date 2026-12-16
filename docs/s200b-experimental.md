@@ -20,8 +20,27 @@ Based on the `codex/h100-local-push` branch, GitHub PR [petretiandrea/home-assis
 - Only one explicitly selected S200B, on the exact tested firmware pair, is supported by this conservative path. Only the three physically verified gestures are provisioned; double click is not provisioned.
 - Initial provisioning requires disarmed pre-existing native rules and a complete snapshot. Each rule is created disabled and read back, then enabled and read back; all other rules must match before and after each write. An interruption marker is persisted before writing; no automatic continuation or deletion is allowed after uncertain provisioning.
 - Existing S200B rules are verified, not rewritten, when Home Assistant reconnects or restarts. A missing or changed rule causes unavailability and requires manual review rather than automatic repair.
-- Shutdown/deselection does not delete persistent S200B rules. The virtual receiver is withdrawn on a normal stop. Removal must use a separate, independently reviewed and tested cleanup procedure, with the original rules protected. Do not remove the Home Assistant ownership store.
-- A manual removal/recovery procedure, full CI, backup, restart and alarm coexistence checks are still required before installation on the security hub.
+- Shutdown/deselection leaves permanent rules in place. A normal stop withdraws the receiver. An interrupted installation retains the ownership plan and blocks further writes.
+- On this security hub an empty original snapshot is a blocker. The manager re-reads the saved plan before writing and verifies the live hub, paired button, receiver registration and rules around each write. An unexpected response stops the sequence.
+
+## Manual diagnosis and removal of permanent S200B rules
+
+This procedure is for a future, authorized maintenance window. It does not apply to the temporary trial journal. No Home Assistant installation is needed on the computer running the tool.
+
+1. Back up HA and the hub rules. **Stop Home Assistant completely and disarm the alarm.** Verify both manually. Keep them that way through the final check. Do not edit Tapo, press the button, interrupt power or run a second tool. The hub offers no atomic compare-and-delete.
+2. Copy the correct H100 entry's `.storage/tapo.local_push.<entry_id>` from the HA configuration directory to a private folder outside the repository. Keep its exact filename. Never edit it, share it, commit it or delete the original. It is the trusted ownership record. If missing, damaged or uncertain, stop.
+3. From the repository root on the same LAN, with uv installed, replace the example path below with the path to the copy. Enter the H100 private IPv4 address (port 80) and Tapo credentials at the prompts. The default command reads only.
+
+```sh
+uv run --no-project --python 3.14.2 --with plugp100==6.0.2 --with aiohttp --with cryptography python tools/s200b_remove.py "/private/tapo.local_push.ENTRY_ID"
+```
+
+4. Review the verified rule IDs and absent count. Require `original_rules_exact_match: true`. Any changed foreign field, including alarm version or timestamp, blocks deletion even after disarming. Never change the backup to make it match. A complete saved plan is required even if provisioning was interrupted. Only the exact native shapes (disabled v1 during provisioning or enabled v2, with a valid execution timestamp) are supported.
+5. For intentional removal only, repeat the same command with `--remove` appended and type exactly `ELIMINAR` when prompted. Missing rules are skipped. Each request targets one verified ID with retries disabled. The tool checks the live devices, receiver list and entire rule set before and after each deletion. It never writes original rules, sends discovery packets, unregisters receivers or modifies HA storage.
+6. On any error, **stop**. A timed-out deletion may have succeeded. Keep the copy, review the alarm and repeat only the read-only diagnosis. Resolve discrepancies independently before considering another explicit removal. There is no automatic rollback.
+7. Repeat diagnosis with the same copy. Expect `verified_rules: []`, `absent: 3` and an exact original match. The interruption flag describes the saved file and will not change. Check the original alarm rules in Tapo. If the receiver still appears registered, review separately before declaring cleanup complete. Keep the ownership file in place, disable the experimental selection before resuming normal operation and verify alarm operation. A stale plan blocks automatic recreation and reuse by S200D. Do not reset the store to bypass that guard.
+
+The CLI cannot prove that HA is stopped or that the security system is disarmed. A disabled local rule is not proof of alarm status. The protocol is undocumented. The empty success result, firmware-specific fields and removal behavior still need controlled hardware validation. Run `npm test` for offline trial and removal simulations plus Ruff. HA lifecycle tests run separately in CI.
 
 ## Real hardware safety gates
 
