@@ -16,3 +16,10 @@ jobs:
     uses: ./.github/workflows/tests.yml
   validate:
     uses: ./.github/workflows/validate.yml
+  trial-safety:
+    name: Offline trial safety
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - run: uv run --no-project --python 3.14.2 --with plugp100==6.0.2 --with aiohttp --with cryptography python -m unittest discover -s tools -p test_s200b_push_trial.py -v
