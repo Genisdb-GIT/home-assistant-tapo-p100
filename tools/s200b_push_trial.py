@@ -281,12 +281,13 @@ async def cleanup_rules(client, original, rules, receiver_id):
         if not owned(rule, current[rule["id"]], receiver_id):
             raise RuntimeError("Unverified trial rule retained")
         await guarded_mutation(client, original, rule, receiver_id, "delete")
-    return await snapshot(client) == original
+    return backup_digest(await snapshot(client)) == backup_digest(original)
 
 
 def check_original(current, original, rules):
     ids = {rule["id"] for rule in rules}
-    if {key: value for key, value in current.items() if key not in ids} != original:
+    unrelated = {key: value for key, value in current.items() if key not in ids}
+    if backup_digest(unrelated) != backup_digest(original):
         raise RuntimeError("Unrelated rules changed; no further trial writes")
 
 
@@ -302,18 +303,19 @@ def make_rules(device_id, original):
     return rules
 
 
-async def trial(client, host, source, username, password, selected, original, journal):
-    receiver_id = secrets.token_hex(20).upper()
-    rules = make_rules(selected.device_id, original)
+async def run_trial(client, host, source, username, password, original, journal, plan, recover):
+    receiver_id = plan["receiver_id"]
+    rules = plan["rules"]
+    original_receivers = set(plan["original_receivers"])
     routes = {rule["id"][-5:]: rule for rule in rules}
     report = {gesture: [] for gesture in GESTURES}
     seen = set()
-    capturing = False
+    active_gesture = None
 
     def on_action(action):
         token = action.get("action_dedup_id")
         if (
-            not capturing
+            active_gesture is None
             or not isinstance(token, str)
             or len(token) != 25
             or not token.startswith("LC6")
@@ -321,15 +323,18 @@ async def trial(client, host, source, username, password, selected, original, jo
         ):
             return
         rule = routes.get(token[8:13])
-        if not rule or action.get("method") != GESTURES[rule["gesture"]][2]:
+        if (
+            not rule
+            or rule["gesture"] != active_gesture
+            or action.get("method") != GESTURES[active_gesture][2]
+        ):
             return
-        gesture = rule["gesture"]
         delta = action.get("params", {}).get("delta")
-        if gesture != "click" and (type(delta) is not int or not 1 <= delta <= 100):
+        if active_gesture != "click" and (type(delta) is not int or not 1 <= delta <= 100):
             return
         seen.add(token)
-        report[gesture].append(delta)
-        print(json.dumps({"push": gesture, "delta": delta}), flush=True)
+        report[active_gesture].append(delta)
+        print(json.dumps({"push": active_gesture, "delta": delta}), flush=True)
 
     receiver = VirtualReceiver(
         auth_hash(username, password), receiver_id, peer=host, on_action=on_action
@@ -351,8 +356,8 @@ async def trial(client, host, source, username, password, selected, original, jo
     }
     runner = web.AppRunner(receiver.application(), access_log=None)
     transport = None
-    announced = False
-    journal_written = False
+    responder = None
+    journal_ready = recover
     cleanup_ok = False
 
     def announce(withdraw=False):
@@ -362,109 +367,95 @@ async def trial(client, host, source, username, password, selected, original, jo
         packet = discovery_reply(
             bytes.fromhex("020000010000000000000000463cb5d3"), value
         )
+        responder.devices[host] = value
         transport.sendto(packet, (host, 21112))
 
+    async def verify_receivers(require_present=False):
+        current = await registered_ids(client)
+        check_receivers(current, original_receivers, receiver_id)
+        if require_present and receiver_id not in current:
+            raise RuntimeError("Temporary receiver disappeared")
+        return receiver_id in current
+
     try:
-        if await snapshot(client) != original:
-            raise RuntimeError("Original rules changed before registration")
+        # Only the planned IDs may be present during recovery. Never assume
+        # a timed-out or interrupted write was not applied.
+        current = await snapshot(client)
+        check_original(current, original, rules if recover else [])
+        if recover:
+            present = [rule for rule in rules if rule["id"] in current]
+            if len(present) > 1 or any(
+                not owned(rule, current[rule["id"]], receiver_id) for rule in present
+            ):
+                raise RuntimeError("Pending rule ownership cannot be verified")
         await runner.setup()
         await web.TCPSite(runner, source, 18080).start()
-        (
-            transport,
-            responder,
-        ) = await asyncio.get_running_loop().create_datagram_endpoint(
+        transport, responder = await asyncio.get_running_loop().create_datagram_endpoint(
             DiscoveryResponder, local_addr=(source, 20002)
         )
-        responder.devices[host] = discovery
-        fd = os.open(journal, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        journal_written = True
-        with os.fdopen(fd, "w") as stream:
-            json.dump(
-                {"hub": host, "receiver_id": receiver_id, "rules": rules},
-                stream,
-                indent=2,
-            )
-            stream.flush()
-            os.fsync(stream.fileno())
-        print("Registering temporary receiver...", flush=True)
-        announced = True
-        for _ in range(6):
-            announce()
-            await asyncio.sleep(3)
-            if await registered(client, receiver_id):
-                break
-        else:
-            raise RuntimeError("Receiver not registered; no rules created")
-        if await snapshot(client) != original:
-            raise RuntimeError("Original rules changed during registration")
-        for rule in rules:
-            current = await snapshot(client)
-            check_original(current, original, rules)
-            if rule["id"] in current:
-                raise RuntimeError("Rule ID conflict")
-            await query(client, "update_rule", rule_input(rule, receiver_id, False, 1))
-            current = await snapshot(client)
-            check_original(current, original, rules)
-            native = current.get(rule["id"], {})
-            if (
-                not owned(rule, native, receiver_id)
-                or native.get("enabled") is not False
-            ):
-                raise RuntimeError("Disabled trial rule ownership not verified")
-            await query(
-                client,
-                "update_rule",
-                rule_input(rule, receiver_id, True, native["version"] + 1),
-            )
-            current = await snapshot(client)
-            check_original(current, original, rules)
-            native = current.get(rule["id"], {})
-            if (
-                not owned(rule, native, receiver_id)
-                or native.get("enabled") is not True
-            ):
-                raise RuntimeError("Active trial rule ownership not verified")
-        current = await snapshot(client)
-        check_original(current, original, rules)
-        if not all(
-            owned(rule, current.get(rule["id"], {}), receiver_id)
-            and current[rule["id"]].get("enabled") is True
-            for rule in rules
-        ):
-            raise RuntimeError("Not all trial rules are active")
-        capturing = True
-        print("READY: click, turn left, turn right. 60 seconds.", flush=True)
-        for _ in range(12):
-            announce()
-            await asyncio.sleep(5)
-        capturing = False
-        print(json.dumps({"push_results": report}), flush=True)
+        if not recover:
+            if await verify_receivers():
+                raise RuntimeError("Temporary receiver ID already registered")
+            # Persist the complete recovery plan BEFORE responding to any
+            # discovery or sending the first announcement.
+            write_journal(journal, plan)
+            journal_ready = True
+            print("Registering temporary receiver...", flush=True)
+            for _ in range(6):
+                announce()
+                await asyncio.sleep(3)
+                if await verify_receivers():
+                    break
+            else:
+                raise RuntimeError("Receiver not registered; no rules created")
+            for rule in rules:
+                gesture = rule["gesture"]
+                await verify_receivers(require_present=True)
+                await guarded_mutation(client, original, rule, receiver_id, "create")
+                await verify_receivers(require_present=True)
+                await guarded_mutation(client, original, rule, receiver_id, "enable")
+                await verify_receivers(require_present=True)
+                active_gesture = gesture
+                print(f"READY: {gesture} — 25 seconds.", flush=True)
+                for _ in range(5):
+                    announce()
+                    await asyncio.sleep(5)
+                active_gesture = None
+                await guarded_mutation(client, original, rule, receiver_id, "delete")
+                await verify_receivers(require_present=True)
+                if not report[gesture]:
+                    print(json.dumps({"no_push_received": gesture}), flush=True)
+                    break
+            print(json.dumps({"push_results": report}), flush=True)
     finally:
-        capturing = False
-        if journal_written and announced:
+        active_gesture = None
+        if journal_ready and transport is not None:
+            rules_restored = False
+            receiver_removed = False
             try:
-                current = await snapshot(client)
-                for rule in rules:
-                    native = current.get(rule["id"])
-                    if native is None:
-                        continue
-                    if not owned(rule, native, receiver_id):
-                        print("WARNING: unverified trial rule retained", flush=True)
-                        continue
-                    await query(
-                        client, "delete_rule", {"delete_list": [{"id": rule["id"]}]}
-                    )
-                    current = await snapshot(client)
-                current = await snapshot(client)
-                rules_restored = current == original
-            except Exception:
-                rules_restored = False
-            try:
-                announce(withdraw=True)
-                await asyncio.sleep(2)
-                receiver_removed = not await registered(client, receiver_id)
-            except Exception:
-                receiver_removed = False
+                # A change in the original rule set or a foreign receiver
+                # is a hard stop, including during recovery.
+                await verify_receivers()
+                rules_restored = await cleanup_rules(
+                    client, original, rules, receiver_id
+                )
+                if not rules_restored:
+                    raise RuntimeError("Original rules do not match")
+                for _ in range(3):
+                    if not await verify_receivers():
+                        receiver_removed = True
+                        break
+                    announce(withdraw=True)
+                    await asyncio.sleep(3)
+                receiver_removed = not await verify_receivers()
+                rules_restored = (
+                    backup_digest(await snapshot(client)) == backup_digest(original)
+                )
+            except Exception as error:
+                print(
+                    json.dumps({"cleanup_error": type(error).__name__}),
+                    flush=True,
+                )
             cleanup_ok = rules_restored and receiver_removed
             print(
                 json.dumps(
@@ -476,34 +467,55 @@ async def trial(client, host, source, username, password, selected, original, jo
                 ),
                 flush=True,
             )
-        elif journal_written:
+        elif not journal_ready:
             cleanup_ok = True
         if transport is not None:
             transport.close()
         await runner.cleanup()
-        if journal_written and cleanup_ok:
+        if journal_ready and cleanup_ok:
             journal.rename(journal.with_name(f"s200b-trial-{receiver_id[:12]}.json"))
-        elif journal_written:
-            print("STOP: keep pending journal; do not retry", flush=True)
+            sync_directory(journal.parent)
+        elif journal.exists():
+            print("STOP: keep pending journal; use recovery only", flush=True)
     if not cleanup_ok:
         raise RuntimeError("Trial cleanup not fully verified")
 
 
-async def main():
-    backup_path = Path(sys.argv[1])
+def validate_journal(plan, host, source, hub_id, original):
+    if (
+        plan.get("format") != 2
+        or plan.get("hub") != host
+        or plan.get("source") != source
+        or plan.get("hub_id") != hub_id
+        or plan.get("backup_digest") != backup_digest(original)
+    ):
+        raise ValueError("Recovery journal does not match this hub and backup")
+    validate_plan(plan["rules"], original, plan["receiver_id"])
+    receivers = plan["original_receivers"]
+    if (
+        not isinstance(receivers, list)
+        or any(not isinstance(item, str) or not item for item in receivers)
+        or len(set(receivers)) != len(receivers)
+        or plan["receiver_id"] in receivers
+    ):
+        raise ValueError("Invalid receiver baseline")
+
+
+async def main_locked(backup_path, journal, recover):
     backup = json.loads(backup_path.read_text())
     if backup.get("snapshot_complete") is not True:
         raise ValueError("Incomplete original backup")
     original = rule_index(backup["native_response"])
-    journal = backup_path.parent / "s200b-push-trial-pending.json"
-    if journal.exists():
-        raise RuntimeError("Existing pending trial; do not retry")
+    if not original or any(rule.get("enabled") is not False for rule in original.values()):
+        raise RuntimeError("Original backup must contain disarmed local rules")
+    if journal.exists() != recover:
+        raise RuntimeError("Pending journal requires --recover; no trial writes")
     host = ipaddress.IPv4Address(input("H100 IPv4: ").strip())
     if not host.is_private or host.is_loopback or host.is_unspecified:
         raise ValueError("LAN address required")
     username = input("Tapo email: ").strip()
     password = getpass.getpass("Tapo password: ")
-    nickname = input("Exact test button name: ").strip()
+    nickname = None if recover else input("Exact test button name: ").strip()
     async with aiohttp.ClientSession(
         timeout=aiohttp.ClientTimeout(total=30),
         cookie_jar=aiohttp.CookieJar(unsafe=True),
@@ -518,19 +530,6 @@ async def main():
         )
         hub = await asyncio.wait_for(connect(cfg, session), 30)
         client = hub.client
-        children = (
-            (await asyncio.wait_for(client.get_child_device_list(all_pages=True), 60))
-            .get_or_raise()
-            .get_children_base_info()
-        )
-        matches = [
-            child
-            for child in children
-            if child.model.upper() == "S200B"
-            and normalize(child.nickname) == normalize(nickname)
-        ]
-        if len(matches) != 1:
-            raise ValueError("Expected exactly one matching S200B")
         info = (
             await asyncio.wait_for(
                 client.execute_raw_request(TapoRequest.get_device_info()), 30
@@ -540,34 +539,91 @@ async def main():
             "1.7.10 Build 260725"
         ):
             raise ValueError("Unverified hub firmware")
-        if not matches[0].firmware_version.startswith("1.13.0"):
-            raise ValueError("Unverified button firmware")
-        if await snapshot(client) != original:
-            raise RuntimeError("Rules differ from original backup")
-        if any(
-            event.get("device_id") == matches[0].device_id
-            for rule in original.values()
-            for team in rule.get("trigger_team_list", [])
-            for event in team.get("event_list", [])
-        ):
-            raise RuntimeError("Test button already used by native rules")
+        hub_id = info["device_id"]
         source = check_ports(str(host))
-        print("Temporary receiver and 3 new local rules; no Dreame commands.")
-        print(
-            "Alarm must be disarmed. Do not edit Tapo or interrupt power during trial."
-        )
-        if input("Type PROBAR to authorize writes, or Enter to exit: ") != "PROBAR":
+        if recover:
+            plan = json.loads(journal.read_text())
+            validate_journal(plan, str(host), source, hub_id, original)
+            print("Recovery: only a strictly verified temporary rule can be removed.")
+        else:
+            children = (
+                (await asyncio.wait_for(client.get_child_device_list(all_pages=True), 60))
+                .get_or_raise()
+                .get_children_base_info()
+            )
+            matches = [
+                child
+                for child in children
+                if child.model.upper() == "S200B"
+                and normalize(child.nickname) == normalize(nickname)
+            ]
+            if len(matches) != 1:
+                raise ValueError("Expected exactly one matching S200B")
+            if not matches[0].firmware_version.startswith("1.13.0"):
+                raise ValueError("Unverified button firmware")
+            if backup_digest(await snapshot(client)) != backup_digest(original):
+                raise RuntimeError("Rules differ from original backup")
+            if any(
+                event.get("device_id") == matches[0].device_id
+                for rule in original.values()
+                for team in rule.get("trigger_team_list", [])
+                for event in team.get("event_list", [])
+            ):
+                raise RuntimeError("Test button already used by native rules")
+            plan = {
+                "format": 2,
+                "hub": str(host),
+                "source": source,
+                "hub_id": hub_id,
+                "backup_digest": backup_digest(original),
+                "receiver_id": secrets.token_hex(20).upper(),
+                "rules": make_rules(matches[0].device_id, original),
+                "original_receivers": sorted(await registered_ids(client)),
+            }
+            validate_journal(plan, str(host), source, hub_id, original)
+            print("Temporary receiver, at most ONE new rule at a time; no Dreame commands.")
+        print("Alarm must be disarmed. Do not edit Tapo or interrupt power during trial.")
+        answer = "RECUPERAR" if recover else "PROBAR"
+        if input(f"Type {answer} to authorize writes, or Enter to exit: ") != answer:
             print("Cancelled without writes.")
             return
-        await trial(
-            client, str(host), source, username, password, matches[0], original, journal
+        await run_trial(
+            client, str(host), source, username, password, original, journal, plan, recover
         )
+
+
+async def main():
+    if len(sys.argv) not in (2, 3) or (len(sys.argv) == 3 and sys.argv[2] != "--recover"):
+        raise ValueError("Usage: s200b_push_trial.py BACKUP [--recover]")
+    backup_path = Path(sys.argv[1])
+    journal = backup_path.parent / "s200b-push-trial-pending.json"
+    lock_path = backup_path.parent / "s200b-push-trial.lock"
+    lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    loop = asyncio.get_running_loop()
+    task = asyncio.current_task()
+    cancelled = False
+
+    def stop_once():
+        nonlocal cancelled
+        if not cancelled:
+            cancelled = True
+            task.cancel()
+
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            loop.add_signal_handler(sig, stop_once)
+        await main_locked(backup_path, journal, len(sys.argv) == 3)
+    finally:
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            loop.remove_signal_handler(sig)
+        os.close(lock_fd)
 
 
 if __name__ == "__main__":
     try:
         asyncio.run(main())
-    except Exception as error:
+    except (Exception, asyncio.CancelledError) as error:
         print(
             json.dumps({"error_type": type(error).__name__, "trial_completed": False})
         )
