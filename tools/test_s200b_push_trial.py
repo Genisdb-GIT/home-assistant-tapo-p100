@@ -189,6 +189,40 @@ class TrialSafetyTests(unittest.IsolatedAsyncioTestCase):
             await self.mutate("delete")
         self.assertEqual(self.hub.writes, [])
 
+    async def test_triggered_rule_is_removed_without_touching_alarm(self):
+        for rule in self.hub.plan:
+            self.rule = rule
+            native = native_rule(rule, True, 2)
+            native["action_setting_list"][0]["trigger_time"] = 1797427425
+            self.hub.rules[rule["id"]] = native
+            await self.mutate("delete")
+        self.assertEqual(self.hub.rules, self.hub.original)
+        self.assertEqual(len(self.hub.writes), 3)
+
+    async def test_timestamp_does_not_override_ownership_checks(self):
+        for value in (None, True, -1, 1, "1797427425", 4294967296):
+            with self.subTest(value=value):
+                native = native_rule(self.rule, True, 2)
+                native["action_setting_list"][0]["trigger_time"] = value
+                self.hub.rules[self.rule["id"]] = native
+                with self.assertRaises(RuntimeError):
+                    await self.mutate("delete")
+        native = native_rule(self.rule, True, 2)
+        native["action_setting_list"][0]["trigger_time"] = 1797427425
+        native["action_setting_list"][0]["device_id"] = OTHER
+        self.hub.rules[self.rule["id"]] = native
+        with self.assertRaises(RuntimeError):
+            await self.mutate("delete")
+        self.assertEqual(self.hub.writes, [])
+
+    async def test_original_timestamp_change_still_blocks_writes(self):
+        self.hub.rules["alarm-rule"]["action_setting_list"] = [
+            {"trigger_time": 1797427425}
+        ]
+        with self.assertRaises(RuntimeError):
+            await self.mutate("create")
+        self.assertEqual(self.hub.writes, [])
+
     async def test_recovery_only_removes_verified_trial_rule(self):
         self.hub.rules[self.rule["id"]] = native_rule(self.rule, True, 2)
         self.assertTrue(
@@ -295,6 +329,10 @@ class TrialSafetyTests(unittest.IsolatedAsyncioTestCase):
                         "method": trial.GESTURES[rule["gesture"]][2],
                         "params": {"delta": 9},
                     }
+                    # Real H100 firmware updates the action execution timestamp.
+                    self.hub.rules[rule["id"]]["action_setting_list"][0][
+                        "trigger_time"
+                    ] = 1797427425
                     callback(event)
                     callback(event)
 
