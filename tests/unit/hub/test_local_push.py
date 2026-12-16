@@ -861,3 +861,153 @@ def test_s200b_does_not_inherit_unverified_s200d_angle_mapping(manager):
     second = manager.hass.bus.async_fire.call_args.args[1]
     assert second["signed_amount"] == -17
     assert second["degrees"] == -60
+
+
+@pytest.fixture
+def s200b_manager(manager):
+    manager.device_ids = {"A" * 40}
+    manager.device_models = {"A" * 40: "S200B"}
+    return manager
+
+
+@pytest.fixture
+def s200b_native_simulator(s200b_manager):
+    manager = s200b_manager
+    fixtures = json.loads((FIXTURES / "h100_native_rules.json").read_text())
+    original = {
+        "alarm-rule": {"id": "alarm-rule", "enabled": False, "version": 4}
+    }
+    native = deepcopy(original)
+    writes = []
+
+    async def query(obj, method, params):
+        assert obj == "action_manager"
+        if method == "debug":
+            return {
+                "sum": len(native),
+                "rule_content_list": deepcopy(list(native.values())),
+            }
+        assert method == "update_rule"
+        identifier = params["smartPk"]["id"]
+        assert identifier not in original
+        saved = manager._store.async_save.call_args.args[0]
+        assert saved["s200b_provisioning"] is True
+        rule = next(r for r in saved["rules"] if r["id"] == identifier)
+        index = {"single_click": 0, "positive": 1, "negative": 2}[rule["gesture"]]
+        value = deepcopy(fixtures[index])
+        value.update(
+            id=identifier, version=params["version"], enabled=params["enabled"]
+        )
+        value["trigger_team_list"][0]["event_list"][0]["device_id"] = rule[
+            "device_id"
+        ]
+        native[identifier] = value
+        writes.append(deepcopy(params))
+        return {}
+
+    manager._query = AsyncMock(side_effect=query)
+    return native, original, writes, query
+
+
+async def test_s200b_provisions_three_rules_once_and_restart_is_read_only(
+    s200b_manager, s200b_native_simulator
+):
+    manager = s200b_manager
+    native, original, writes, _ = s200b_native_simulator
+    await manager._reconcile()
+    assert len(writes) == 6
+    assert len(manager.rule_ids) == 3
+    assert manager._state["s200b_provisioning"] is False
+    assert manager._state["s200b_managed"] is True
+    assert native["alarm-rule"] == original["alarm-rule"]
+    for identifier in manager.rule_ids:
+        native[identifier]["action_setting_list"][0]["trigger_time"] = 1797427425
+    # The user may arm the alarm after provisioning.
+    native["alarm-rule"]["enabled"] = True
+    await manager._reconcile()
+    assert len(writes) == 6
+    assert len(manager._routes) == 3
+    # Reconnect must not recreate a missing rule.
+    del native[manager.rule_ids[0]]
+    with pytest.raises(RuntimeError, match="missing or changed"):
+        await manager._reconcile()
+    assert len(writes) == 6
+    assert manager._routes == {}
+
+
+async def test_s200b_interrupted_write_never_retries_or_deletes_on_unload(
+    s200b_manager, s200b_native_simulator
+):
+    manager = s200b_manager
+    native, original, writes, query = s200b_native_simulator
+
+    async def interrupted(obj, method, params):
+        result = await query(obj, method, params)
+        if method == "update_rule":
+            raise TimeoutError
+        return result
+
+    manager._query = AsyncMock(side_effect=interrupted)
+    with pytest.raises(TimeoutError):
+        await manager._reconcile()
+    assert manager._state["s200b_provisioning"] is True
+    with pytest.raises(RuntimeError, match="manual review"):
+        await manager._reconcile()
+    manager._session = MagicMock(closed=False)
+    manager._session.close = AsyncMock()
+    await manager.async_stop()
+    assert len(writes) == 1
+    assert native["alarm-rule"] == original["alarm-rule"]
+
+
+async def test_s200b_unrelated_rule_change_stops_provisioning(
+    s200b_manager, s200b_native_simulator
+):
+    manager = s200b_manager
+    native, _, writes, query = s200b_native_simulator
+
+    async def altered(obj, method, params):
+        result = await query(obj, method, params)
+        if method == "update_rule":
+            native["alarm-rule"]["enabled"] = True
+        return result
+
+    manager._query = AsyncMock(side_effect=altered)
+    with pytest.raises(RuntimeError, match="could not be verified"):
+        await manager._reconcile()
+    assert len(writes) == 1
+    assert manager._state["s200b_provisioning"] is True
+
+
+async def test_s200b_armed_alarm_blocks_initial_provisioning(
+    s200b_manager, s200b_native_simulator
+):
+    native, _, writes, _ = s200b_native_simulator
+    native["alarm-rule"]["enabled"] = True
+    with pytest.raises(RuntimeError, match="Disarm"):
+        await s200b_manager._reconcile()
+    assert writes == []
+
+
+async def test_s200b_ownership_cannot_be_reused_by_s200d(s200b_manager):
+    manager = s200b_manager
+    manager._state["s200b_managed"] = True
+    manager.device_models = {"A" * 40: "S200D"}
+    manager._query = AsyncMock()
+    with pytest.raises(RuntimeError, match="manual removal"):
+        await manager._reconcile()
+    manager._query.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        {"rule_content_list": []},
+        {"sum": True, "rule_content_list": [{"id": "alarm"}]},
+        {"sum": 2, "rule_content_list": [{"id": "alarm"}, {"id": "alarm"}]},
+    ],
+)
+async def test_native_snapshot_rejects_missing_count_or_duplicate_ids(manager, response):
+    manager._query = AsyncMock(return_value=response)
+    with pytest.raises(RuntimeError):
+        await manager._native_rules()
