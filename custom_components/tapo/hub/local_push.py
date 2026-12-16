@@ -6,6 +6,7 @@ brightness delta; optional legacy degrees use S200D's observed 30-degree steps.
 
 import asyncio
 from collections import OrderedDict
+from copy import deepcopy
 import hashlib
 import ipaddress
 import logging
@@ -39,6 +40,7 @@ CONF_LOCAL_PUSH_HOST = "local_push_host"
 CONF_LOCAL_PUSH_LEGACY_DEGREES = "local_push_legacy_degrees"
 CONF_LOCAL_PUSH_S200B_EXPERIMENTAL = "local_push_s200b_experimental"
 DEFAULT_LOCAL_PUSH_PORT = 18080
+_S200B_GESTURES = ("single_click", "positive", "negative")
 EVENT_LOCAL_PUSH = "tapo_local_push"
 DISCOVERY_KEY = "tapo_local_push_discovery"
 DISCOVERY_LOCK_KEY = "tapo_local_push_discovery_lock"
@@ -143,6 +145,13 @@ class LocalPushManager:
         self._last_reconciled = 0.0
 
     @property
+    def _experimental_s200b(self):
+        return any(
+            self.device_models.get(device_id) == "S200B"
+            for device_id in self.device_ids
+        )
+
+    @property
     def receiver_id(self):
         return self._state.get("receiver_id")
 
@@ -185,6 +194,24 @@ class LocalPushManager:
         self._state = await self._store.async_load() or {}
         self._state.setdefault("receiver_id", secrets.token_hex(20).upper())
         self._state.setdefault("rules", [])
+        if self._experimental_s200b:
+            children = [
+                child
+                for child in self.hub.children
+                if child.device_id in self.device_ids
+            ]
+            if (
+                len(children) != 1
+                or len(self.device_ids) != 1
+                or children[0].model != "S200B"
+                or children[0].firmware_version != "1.13.0 Build 250226 Rel.134253"
+                or self.hub.firmware_version != "1.7.10 Build 260725 Rel.042335"
+            ):
+                raise ValueError("S200B requires the tested firmware and one button")
+            if self.receiver_id.upper() in {
+                child.device_id.upper() for child in self.hub.children
+            }:
+                raise RuntimeError("Virtual receiver conflicts with a paired device")
         await self._store.async_save(self._state)
         data = self.entry.data
         owner = hashlib.md5(data["username"].encode()).hexdigest()
@@ -262,14 +289,16 @@ class LocalPushManager:
     async def _query(self, obj, method, params):
         if self._client is None:
             await self._connect()
-        result = await asyncio.wait_for(
-            self._client.execute_raw_request(
-                TapoRequest(
-                    "debug_nbus", {"obj": obj, "method": method, "params": params}
-                )
-            ),
-            15,
+        request = TapoRequest(
+            "debug_nbus", {"obj": obj, "method": method, "params": params}
         )
+        if method in {"update_rule", "delete_rule"}:
+            # Do not let plugp100 retransmit an ambiguous mutation.
+            result = await asyncio.wait_for(
+                self._client.protocol.send_request(request, retry=0), 15
+            )
+            return result.get_or_raise().result
+        result = await asyncio.wait_for(self._client.execute_raw_request(request), 15)
         return result.get_or_raise()
 
     def _announce(self, withdrawing=False):
@@ -292,6 +321,8 @@ class LocalPushManager:
     async def _run(self):
         while not self._stop.is_set():
             try:
+                if self._state.get("s200b_provisioning"):
+                    raise RuntimeError("Interrupted S200B provisioning; manual review required")
                 if not self.listening:
                     await self._async_bind()
                 self._announce()
@@ -396,10 +427,23 @@ class LocalPushManager:
         response = await self._query(
             "action_manager", "debug", {"method": "rule_content", "index": 0}
         )
-        rules = response.get("rule_content_list", [])
-        native = {rule["id"]: rule for rule in rules}
-        if response.get("sum", len(rules)) != len(native):
+        rules = response.get("rule_content_list")
+        count = response.get("sum")
+        if (
+            not isinstance(rules, list)
+            or type(count) is not int
+            or count != len(rules)
+            or any(
+                not isinstance(rule, dict)
+                or not isinstance(rule.get("id"), str)
+                or not rule["id"]
+                for rule in rules
+            )
+        ):
             raise RuntimeError("Incomplete native rule snapshot; refusing mutation")
+        native = {rule["id"]: rule for rule in rules}
+        if len(native) != count:
+            raise RuntimeError("Duplicate native rule ID; refusing mutation")
         return native
 
     async def _delete_owned(self, rules, native):
@@ -422,6 +466,9 @@ class LocalPushManager:
             raise
 
     async def _async_reconcile_rules(self):
+        if self._experimental_s200b:
+            await self._async_reconcile_s200b()
+            return
         native = await self._native_rules()
         identifiers = set(native) | {rule["id"] for rule in self._state["rules"]}
         for rule in self._state["rules"]:
@@ -487,6 +534,111 @@ class LocalPushManager:
                 raise RuntimeError("Ambiguous source rule suffix")
             routes[token] = rule
         self._routes = routes
+
+    async def _async_reconcile_s200b(self):
+        """Provision three tested gestures once; subsequent reconnects are read-only."""
+        if self._state.get("s200b_provisioning"):
+            raise RuntimeError("Interrupted S200B provisioning; manual review required")
+        if len(self.device_ids) != 1:
+            raise RuntimeError("S200B provisioning requires exactly one selected button")
+        device_id = next(iter(self.device_ids))
+        native = await self._native_rules()
+        rules = self._state["rules"]
+
+        if rules:
+            if (
+                len(rules) != len(_S200B_GESTURES)
+                or {r["gesture"] for r in rules} != set(_S200B_GESTURES)
+                or any(r["device_id"] != device_id for r in rules)
+                or len({r["id"][-5:] for r in rules}) != len(rules)
+            ):
+                raise RuntimeError("Unexpected S200B ownership plan; refusing writes")
+            for rule in rules:
+                current = native.get(rule["id"])
+                if (
+                    current is None
+                    or current.get("enabled") is not True
+                    or not self._owns_native_rule(rule, current)
+                    or any(
+                        identifier != rule["id"]
+                        and identifier[-5:] == rule["id"][-5:]
+                        for identifier in native
+                    )
+                ):
+                    raise RuntimeError("S200B rule missing or changed; manual review required")
+            self._routes = {r["id"][-5:]: r for r in rules}
+            return
+
+        # No existing rules may involve the source or the virtual receiver.
+        for rule in native.values():
+            sources = [
+                event.get("device_id")
+                for team in rule.get("trigger_team_list", [])
+                for event in team.get("event_list", [])
+            ]
+            targets = [
+                action.get("device_id")
+                for action in rule.get("action_setting_list", [])
+            ]
+            if {device_id, self.receiver_id}.intersection(sources + targets):
+                raise RuntimeError("S200B or receiver already used by a native rule")
+
+        # Keep a complete baseline, including every unrelated rule field.
+        expected = deepcopy(native)
+        tokens = {identifier[-5:] for identifier in native}
+        planned = []
+        for gesture in _S200B_GESTURES:
+            identifier = "H" + secrets.token_hex(4)[:7]
+            while identifier[-5:] in tokens:
+                identifier = "H" + secrets.token_hex(4)[:7]
+            tokens.add(identifier[-5:])
+            planned.append(
+                {"id": identifier, "device_id": device_id, "gesture": gesture}
+            )
+        # Persist an interruption latch before the first write. Neither restart
+        # nor unload may automatically repair/delete a partially provisioned set.
+        self._state["rules"] = planned
+        self._state["s200b_provisioning"] = True
+        await self._store.async_save(deepcopy(self._state))
+        for rule in planned:
+            identifier = rule["id"]
+            for enabled in (False, True):
+                before = await self._native_rules()
+                if before != expected:
+                    raise RuntimeError("Native rules changed before S200B write")
+                if not enabled:
+                    if identifier in before:
+                        raise RuntimeError("S200B rule ID collision")
+                    version = 1
+                else:
+                    current = before.get(identifier)
+                    if (
+                        not current
+                        or current.get("enabled") is not False
+                        or not self._owns_native_rule(rule, current)
+                        or type(current.get("version")) is not int
+                    ):
+                        raise RuntimeError("S200B disabled rule not verified")
+                    version = current["version"] + 1
+                await self._query(
+                    "action_manager",
+                    "update_rule",
+                    self._rule_input(rule, enabled, version),
+                )
+                after = await self._native_rules()
+                current = after.get(identifier)
+                if (
+                    {k: v for k, v in after.items() if k != identifier}
+                    != {k: v for k, v in before.items() if k != identifier}
+                    or not current
+                    or current.get("enabled") is not enabled
+                    or not self._owns_native_rule(rule, current)
+                ):
+                    raise RuntimeError("S200B write could not be verified")
+                expected = deepcopy(after)
+        self._state["s200b_provisioning"] = False
+        await self._store.async_save(deepcopy(self._state))
+        self._routes = {r["id"][-5:]: r for r in planned}
 
     @callback
     def _on_action(self, action):
@@ -565,7 +717,13 @@ class LocalPushManager:
             self._task.cancel()
             await asyncio.gather(self._task, return_exceptions=True)
         try:
-            if self._state.get("rules") and self._session and not self._session.closed:
+            if (
+                not self._experimental_s200b
+                and not self._state.get("s200b_provisioning")
+                and self._state.get("rules")
+                and self._session
+                and not self._session.closed
+            ):
                 async with asyncio.timeout(10):
                     await self._delete_owned(
                         self._state.get("rules", []), await self._native_rules()
@@ -577,7 +735,8 @@ class LocalPushManager:
             )
         if self._transport:
             try:
-                self._announce(withdrawing=True)
+                if not self._state.get("s200b_provisioning"):
+                    self._announce(withdrawing=True)
                 await asyncio.sleep(0.1)
             except OSError:
                 _LOGGER.debug("Could not send receiver withdrawal")
