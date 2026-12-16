@@ -867,6 +867,7 @@ def test_s200b_does_not_inherit_unverified_s200d_angle_mapping(manager):
 def s200b_manager(manager):
     manager.device_ids = {"A" * 40}
     manager.device_models = {"A" * 40: "S200B"}
+    manager.hub.device_id = "C" * 40
     return manager
 
 
@@ -915,6 +916,8 @@ async def test_s200b_provisions_three_rules_once_and_restart_is_read_only(
     assert len(manager.rule_ids) == 3
     assert manager._state["s200b_provisioning"] is False
     assert manager._state["s200b_managed"] is True
+    assert manager._state["s200b_hub_id"] == manager.hub.device_id
+    assert manager._state["s200b_original_rules"] == original
     assert native["alarm-rule"] == original["alarm-rule"]
     for identifier in manager.rule_ids:
         native[identifier]["action_setting_list"][0]["trigger_time"] = 1797427425
