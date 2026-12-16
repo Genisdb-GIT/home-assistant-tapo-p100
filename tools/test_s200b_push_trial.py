@@ -1,0 +1,324 @@
+"""Offline safety tests for the standalone S200B trial (no real hub or NAS)."""
+
+import asyncio
+from copy import deepcopy
+import importlib
+import json
+from pathlib import Path
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import AsyncMock, MagicMock, patch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tools"))
+sys.path.insert(0, str(ROOT / "custom_components" / "tapo" / "hub"))
+trial = importlib.import_module("s200b_push_trial")
+
+RECEIVER = "F" * 40
+BUTTON = "A" * 40
+OTHER = "B" * 40
+FIXTURES = json.loads((ROOT / "tests/fixtures/h100_native_rules.json").read_text())
+
+
+def original_rules():
+    return {
+        "alarm-rule": {
+            "id": "alarm-rule",
+            "enabled": False,
+            "version": 4,
+            "trigger_team_list": [{"event_list": [{"device_id": OTHER}]}],
+        }
+    }
+
+
+def native_rule(rule, enabled=False, version=1):
+    fixture_index = {"click": 0, "left": 2, "right": 1}[rule["gesture"]]
+    result = deepcopy(FIXTURES[fixture_index])
+    result.update(id=rule["id"], enabled=enabled, version=version)
+    return result
+
+
+class FakeHub:
+    """Independent native fixtures; all operations stay in memory."""
+
+    def __init__(self):
+        self.original = original_rules()
+        self.rules = deepcopy(self.original)
+        self.plan = trial.make_rules(BUTTON, self.original)
+        self.operations = []
+        self.receivers = {OTHER}
+        self.client = SimpleNamespace(
+            protocol=SimpleNamespace(send_request=AsyncMock(side_effect=self.send)),
+            close=AsyncMock(),
+        )
+        self.fail_next_write = None
+        self.incomplete = False
+        self.max_temporary = 0
+
+    async def send(self, request, retry):
+        assert request.method == "debug_nbus"
+        assert request.params["obj"] == "action_manager"
+        method = request.params["method"]
+        params = request.params["params"]
+        self.operations.append((method, deepcopy(params), retry))
+        if method == "debug":
+            assert params == {"method": "rule_content", "index": 0}
+            result = {
+                "sum": len(self.rules) + int(self.incomplete),
+                "rule_content_list": deepcopy(list(self.rules.values())),
+            }
+        elif method == "get_local_device_list":
+            result = {"device_list": sorted(self.receivers)}
+        elif method in {"update_rule", "delete_rule"}:
+            assert retry == 0
+            failure, self.fail_next_write = self.fail_next_write, None
+            if failure == "before":
+                raise TimeoutError
+            if method == "update_rule":
+                identifier = params["smartPk"]["id"]
+                assert identifier not in self.original
+                rule = next(rule for rule in self.plan if rule["id"] == identifier)
+                assert params == trial.rule_input(
+                    rule, RECEIVER, params["enabled"], params["version"]
+                )
+                self.rules[identifier] = native_rule(
+                    rule, params["enabled"], params["version"]
+                )
+            else:
+                identifier = params["delete_list"][0]["id"]
+                assert identifier not in self.original
+                assert len(params["delete_list"]) == 1
+                del self.rules[identifier]
+            self.max_temporary = max(
+                self.max_temporary, len(set(self.rules) - set(self.original))
+            )
+            if failure == "after":
+                raise TimeoutError
+            result = {}
+        else:
+            raise AssertionError(f"Unexpected operation: {method}")
+        return SimpleNamespace(
+            get_or_raise=lambda: SimpleNamespace(result=result)
+        )
+
+    @property
+    def writes(self):
+        return [
+            op for op in self.operations if op[0] in {"update_rule", "delete_rule"}
+        ]
+
+
+class TrialSafetyTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.hub = FakeHub()
+        self.rule = self.hub.plan[0]
+
+    async def mutate(self, method):
+        return await trial.guarded_mutation(
+            self.hub.client, self.hub.original, self.rule, RECEIVER, method
+        )
+
+    async def test_one_rule_at_a_time_and_exact_restore(self):
+        for rule in self.hub.plan:
+            self.rule = rule
+            await self.mutate("create")
+            await self.mutate("enable")
+            await self.mutate("delete")
+        self.assertEqual(self.hub.rules, self.hub.original)
+        self.assertEqual(self.hub.max_temporary, 1)
+        self.assertEqual(len(self.hub.writes), 9)
+
+    async def test_timeout_after_write_is_read_back_not_repeated(self):
+        self.hub.fail_next_write = "after"
+        with patch.object(trial.asyncio, "sleep", AsyncMock()):
+            await self.mutate("create")
+        self.assertEqual(len(self.hub.writes), 1)
+        self.hub.client.close.assert_awaited_once()
+        self.assertIn(self.rule["id"], self.hub.rules)
+
+    async def test_timeout_before_write_stops_without_retry(self):
+        self.hub.fail_next_write = "before"
+        with patch.object(trial.asyncio, "sleep", AsyncMock()):
+            with self.assertRaises(RuntimeError):
+                await self.mutate("create")
+        self.assertEqual(len(self.hub.writes), 1)
+        self.assertEqual(self.hub.rules, self.hub.original)
+
+    async def test_uncertain_delete_confirmed_without_repeat(self):
+        await self.mutate("create")
+        self.hub.fail_next_write = "after"
+        with patch.object(trial.asyncio, "sleep", AsyncMock()):
+            await self.mutate("delete")
+        self.assertEqual(len(self.hub.writes), 2)
+        self.assertEqual(self.hub.rules, self.hub.original)
+
+    async def test_original_rule_changed_blocks_writes(self):
+        self.hub.rules["alarm-rule"]["enabled"] = True
+        with self.assertRaises(RuntimeError):
+            await self.mutate("create")
+        self.assertEqual(self.hub.writes, [])
+
+    async def test_original_rule_id_cannot_be_modified(self):
+        self.rule = dict(self.rule, id="alarm-rule")
+        with self.assertRaises(RuntimeError):
+            await self.mutate("delete")
+        self.assertEqual(self.hub.writes, [])
+
+    async def test_incomplete_snapshot_blocks_writes(self):
+        self.hub.incomplete = True
+        with self.assertRaises(ValueError):
+            await self.mutate("create")
+        self.assertEqual(self.hub.writes, [])
+
+    async def test_collision_never_overwrites(self):
+        self.hub.rules[self.rule["id"]] = native_rule(self.rule)
+        with self.assertRaises(RuntimeError):
+            await self.mutate("create")
+        self.assertEqual(self.hub.writes, [])
+
+    async def test_changed_target_never_deleted(self):
+        self.hub.rules[self.rule["id"]] = native_rule(self.rule)
+        self.hub.rules[self.rule["id"]]["action_setting_list"][0]["device_id"] = OTHER
+        with self.assertRaises(RuntimeError):
+            await trial.cleanup_rules(
+                self.hub.client, self.hub.original, self.hub.plan, RECEIVER
+            )
+        self.assertEqual(self.hub.writes, [])
+
+    async def test_changed_trigger_time_never_deleted(self):
+        self.hub.rules[self.rule["id"]] = native_rule(self.rule)
+        self.hub.rules[self.rule["id"]]["action_setting_list"][0]["trigger_time"] = 1
+        with self.assertRaises(RuntimeError):
+            await self.mutate("delete")
+        self.assertEqual(self.hub.writes, [])
+
+    async def test_recovery_only_removes_verified_trial_rule(self):
+        self.hub.rules[self.rule["id"]] = native_rule(self.rule, True, 2)
+        self.assertTrue(
+            await trial.cleanup_rules(
+                self.hub.client, self.hub.original, self.hub.plan, RECEIVER
+            )
+        )
+        self.assertEqual(self.hub.rules, self.hub.original)
+        self.assertEqual(len(self.hub.writes), 1)
+
+    async def test_recovery_stops_if_unrelated_rules_changed(self):
+        self.hub.rules[self.rule["id"]] = native_rule(self.rule, True, 2)
+        self.hub.rules["alarm-rule"]["enabled"] = True
+        with self.assertRaises(RuntimeError):
+            await trial.cleanup_rules(
+                self.hub.client, self.hub.original, self.hub.plan, RECEIVER
+            )
+        self.assertEqual(self.hub.writes, [])
+
+    async def test_unexpected_operation_never_sent(self):
+        with self.assertRaises(ValueError):
+            await trial.query(self.hub.client, "reset", {})
+        self.assertEqual(self.hub.operations, [])
+
+    async def test_receiver_changes_rejected(self):
+        with self.assertRaises(RuntimeError):
+            trial.check_receivers({RECEIVER, BUTTON}, {OTHER}, RECEIVER)
+
+    def test_journal_rejects_conflicting_id_and_wrong_hub(self):
+        plan = {
+            "format": 2,
+            "hub": "192.0.2.1",
+            "source": "192.0.2.2",
+            "hub_id": "hub",
+            "backup_digest": trial.backup_digest(self.hub.original),
+            "receiver_id": RECEIVER,
+            "rules": self.hub.plan,
+            "original_receivers": [OTHER],
+        }
+        trial.validate_journal(
+            plan, "192.0.2.1", "192.0.2.2", "hub", self.hub.original
+        )
+        with self.assertRaises(ValueError):
+            trial.validate_journal(
+                plan, "192.0.2.1", "192.0.2.2", "different", self.hub.original
+            )
+        plan["rules"][0]["id"] = "alarm-rule"
+        with self.assertRaises(ValueError):
+            trial.validate_plan(plan["rules"], self.hub.original, RECEIVER)
+
+    async def test_full_simulated_trial_never_touches_alarm(self):
+        # No sockets or real HTTP: emulate discovery and capture callbacks.
+        plan = {
+            "receiver_id": RECEIVER,
+            "rules": self.hub.plan,
+            "original_receivers": [OTHER],
+        }
+        callback = None
+
+        def receiver_factory(*args, **kwargs):
+            nonlocal callback
+            callback = kwargs["on_action"]
+            return SimpleNamespace(
+                mac="02:00:00:00:00:00", application=lambda: None
+            )
+
+        def packet_sent(packet, _address):
+            message = json.loads(packet[16:])["result"]
+            if message["factory_default"]:
+                self.hub.receivers.discard(RECEIVER)
+            else:
+                self.hub.receivers.add(RECEIVER)
+
+        async def fake_sleep(_seconds):
+            for rule in self.hub.plan:
+                if self.hub.rules.get(rule["id"], {}).get("enabled") is True:
+                    token = "LC6xxxxx" + rule["id"][-5:] + "x" * 12
+                    event = {
+                        "action_dedup_id": token,
+                        "method": trial.GESTURES[rule["gesture"]][2],
+                        "params": {"delta": 9},
+                    }
+                    callback(event)
+                    callback(event)
+
+        transport = MagicMock()
+        transport.sendto.side_effect = packet_sent
+        responder = SimpleNamespace(devices={})
+        runner = MagicMock()
+        runner.setup = AsyncMock()
+        runner.cleanup = AsyncMock()
+        site = MagicMock()
+        site.start = AsyncMock()
+        with tempfile.TemporaryDirectory() as folder:
+            journal = Path(folder) / "pending.json"
+            with (
+                patch.object(trial, "VirtualReceiver", side_effect=receiver_factory),
+                patch.object(trial.web, "AppRunner", return_value=runner),
+                patch.object(trial.web, "TCPSite", return_value=site),
+                patch.object(
+                    asyncio.get_running_loop(),
+                    "create_datagram_endpoint",
+                    AsyncMock(return_value=(transport, responder)),
+                ),
+                patch.object(trial.asyncio, "sleep", side_effect=fake_sleep),
+                patch.object(trial, "sync_directory"),
+            ):
+                await trial.run_trial(
+                    self.hub.client,
+                    "192.0.2.1",
+                    "192.0.2.2",
+                    "test",
+                    "test",
+                    self.hub.original,
+                    journal,
+                    plan,
+                    False,
+                )
+            self.assertFalse(journal.exists())
+            self.assertEqual(len(list(Path(folder).glob("s200b-trial-*.json"))), 1)
+        self.assertEqual(self.hub.rules, self.hub.original)
+        self.assertEqual(self.hub.receivers, {OTHER})
+        self.assertEqual(self.hub.max_temporary, 1)
+        self.assertEqual(len(self.hub.writes), 9)
+
+
+if __name__ == "__main__":
+    unittest.main()
