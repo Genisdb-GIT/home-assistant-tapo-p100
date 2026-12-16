@@ -126,9 +126,9 @@ class TrialSafetyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.hub.max_temporary, 1)
         self.assertEqual(len(self.hub.writes), 9)
 
-    async def test_timeout_after_write_is_read_back_not_repeated(self):
+    async def test_timeout_after_write_requires_recovery_not_retry(self):
         self.hub.fail_next_write = "after"
-        with patch.object(trial.asyncio, "sleep", AsyncMock()):
+        with self.assertRaises(trial.TrialWriteUncertain):
             await self.mutate("create")
         self.assertEqual(len(self.hub.writes), 1)
         self.hub.client.close.assert_awaited_once()
@@ -136,16 +136,15 @@ class TrialSafetyTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_timeout_before_write_stops_without_retry(self):
         self.hub.fail_next_write = "before"
-        with patch.object(trial.asyncio, "sleep", AsyncMock()):
-            with self.assertRaises(RuntimeError):
-                await self.mutate("create")
+        with self.assertRaises(trial.TrialWriteUncertain):
+            await self.mutate("create")
         self.assertEqual(len(self.hub.writes), 1)
         self.assertEqual(self.hub.rules, self.hub.original)
 
-    async def test_uncertain_delete_confirmed_without_repeat(self):
+    async def test_uncertain_delete_requires_recovery_without_repeat(self):
         await self.mutate("create")
         self.hub.fail_next_write = "after"
-        with patch.object(trial.asyncio, "sleep", AsyncMock()):
+        with self.assertRaises(trial.TrialWriteUncertain):
             await self.mutate("delete")
         self.assertEqual(len(self.hub.writes), 2)
         self.assertEqual(self.hub.rules, self.hub.original)
@@ -238,7 +237,35 @@ class TrialSafetyTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             trial.validate_plan(plan["rules"], self.hub.original, RECEIVER)
 
+    def test_existing_rule_action_target_blocks_trial(self):
+        self.hub.original["alarm-rule"]["action_setting_list"] = [{"device_id": BUTTON}]
+        with self.assertRaises(ValueError):
+            trial.validate_plan(self.hub.plan, self.hub.original, RECEIVER)
+
+    async def test_failed_post_write_read_requires_recovery(self):
+        real_snapshot = trial.snapshot
+        reads = 0
+
+        async def broken_snapshot(client):
+            nonlocal reads
+            reads += 1
+            if reads == 2:
+                raise TimeoutError
+            return await real_snapshot(client)
+
+        with patch.object(trial, "snapshot", side_effect=broken_snapshot):
+            with self.assertRaises(trial.TrialWriteUncertain):
+                await self.mutate("create")
+        self.assertEqual(len(self.hub.writes), 1)
+        self.assertIn(self.rule["id"], self.hub.rules)
+
     async def test_full_simulated_trial_never_touches_alarm(self):
+        await self.simulate_trial(False)
+
+    async def test_full_trial_uncertain_write_never_mutates_in_finally(self):
+        await self.simulate_trial(True)
+
+    async def simulate_trial(self, uncertain):
         # No sockets or real HTTP: emulate discovery and capture callbacks.
         plan = {
             "receiver_id": RECEIVER,
@@ -279,6 +306,8 @@ class TrialSafetyTests(unittest.IsolatedAsyncioTestCase):
         runner.cleanup = AsyncMock()
         site = MagicMock()
         site.start = AsyncMock()
+        if uncertain:
+            self.hub.fail_next_write = "after"
         with tempfile.TemporaryDirectory() as folder:
             journal = Path(folder) / "pending.json"
             with (
@@ -293,7 +322,7 @@ class TrialSafetyTests(unittest.IsolatedAsyncioTestCase):
                 patch.object(trial.asyncio, "sleep", side_effect=fake_sleep),
                 patch.object(trial, "sync_directory"),
             ):
-                await trial.run_trial(
+                args = (
                     self.hub.client,
                     "192.0.2.1",
                     "192.0.2.2",
@@ -304,6 +333,15 @@ class TrialSafetyTests(unittest.IsolatedAsyncioTestCase):
                     plan,
                     False,
                 )
+                if uncertain:
+                    with self.assertRaises(trial.TrialWriteUncertain):
+                        await trial.run_trial(*args)
+                    self.assertTrue(journal.exists())
+                    self.assertEqual(len(self.hub.writes), 1)
+                    self.assertEqual(self.hub.rules["alarm-rule"], self.hub.original["alarm-rule"])
+                    self.assertEqual(self.hub.receivers, {OTHER, RECEIVER})
+                    return
+                await trial.run_trial(*args)
             self.assertFalse(journal.exists())
             self.assertEqual(len(list(Path(folder).glob("s200b-trial-*.json"))), 1)
         self.assertEqual(self.hub.rules, self.hub.original)
