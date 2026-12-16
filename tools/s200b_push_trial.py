@@ -5,7 +5,6 @@ Never run while relying on the hub as an armed security system.
 """
 
 import asyncio
-import fcntl
 import getpass
 import hashlib
 import ipaddress
@@ -95,6 +94,7 @@ def owned(rule, native, receiver_id):
         and native.get("effective_periods") == [PERIOD]
         and actions[0].get("device_id") == receiver_id
         and actions[0].get("type") == 3
+        and actions[0].get("trigger_time") == 0
         and actions[0].get("delay_seconds") == 0
         and actions[0].get("future_type") == 0
         and not actions[0].get("action_id")
@@ -234,7 +234,10 @@ async def guarded_mutation(client, original, rule, receiver_id, method):
         if native is None or not owned(rule, native, receiver_id):
             raise RuntimeError("Trial rule ownership not verified")
         if method == "enable":
-            if native.get("enabled") is not False or type(native.get("version")) is not int:
+            if (
+                native.get("enabled") is not False
+                or type(native.get("version")) is not int
+            ):
                 raise RuntimeError("Unexpected disabled trial state")
             params = rule_input(rule, receiver_id, True, native["version"] + 1)
             operation = "update_rule"
@@ -245,9 +248,11 @@ async def guarded_mutation(client, original, rule, receiver_id, method):
             enabled = None
     else:
         raise ValueError("Unknown mutation")
+    uncertain = False
     try:
         await query(client, operation, params)
     except Exception as error:
+        uncertain = True
         print(
             json.dumps({"uncertain_write": method, "error_type": type(error).__name__}),
             flush=True,
@@ -256,6 +261,12 @@ async def guarded_mutation(client, original, rule, receiver_id, method):
     # never send the same write again automatically.
     after = await snapshot(client)
     check_original(after, original, [rule])
+    if uncertain:
+        await asyncio.sleep(2)
+        confirmed = await snapshot(client)
+        if backup_digest(confirmed) != backup_digest(after):
+            raise RuntimeError("Unstable state after uncertain write")
+        after = confirmed
     current = after.get(validate_id)
     if method == "delete":
         if current is not None:
@@ -303,7 +314,9 @@ def make_rules(device_id, original):
     return rules
 
 
-async def run_trial(client, host, source, username, password, original, journal, plan, recover):
+async def run_trial(
+    client, host, source, username, password, original, journal, plan, recover
+):
     receiver_id = plan["receiver_id"]
     rules = plan["rules"]
     original_receivers = set(plan["original_receivers"])
@@ -330,7 +343,9 @@ async def run_trial(client, host, source, username, password, original, journal,
         ):
             return
         delta = action.get("params", {}).get("delta")
-        if active_gesture != "click" and (type(delta) is not int or not 1 <= delta <= 100):
+        if active_gesture != "click" and (
+            type(delta) is not int or not 1 <= delta <= 100
+        ):
             return
         seen.add(token)
         report[active_gesture].append(delta)
@@ -390,7 +405,10 @@ async def run_trial(client, host, source, username, password, original, journal,
                 raise RuntimeError("Pending rule ownership cannot be verified")
         await runner.setup()
         await web.TCPSite(runner, source, 18080).start()
-        transport, responder = await asyncio.get_running_loop().create_datagram_endpoint(
+        (
+            transport,
+            responder,
+        ) = await asyncio.get_running_loop().create_datagram_endpoint(
             DiscoveryResponder, local_addr=(source, 20002)
         )
         if not recover:
@@ -441,17 +459,20 @@ async def run_trial(client, host, source, username, password, original, journal,
                 )
                 if not rules_restored:
                     raise RuntimeError("Original rules do not match")
+                # Withdraw even if the registration is not currently visible.
+                # A discovery response may have been in flight during a timeout.
                 for _ in range(3):
-                    if not await verify_receivers():
-                        receiver_removed = True
-                        break
                     announce(withdraw=True)
                     await asyncio.sleep(3)
+                    await verify_receivers()
                 receiver_removed = not await verify_receivers()
-                rules_restored = (
-                    backup_digest(await snapshot(client)) == backup_digest(original)
+                rules_restored = backup_digest(await snapshot(client)) == backup_digest(
+                    original
                 )
             except Exception as error:
+                # A final verification error must never archive a pending trial.
+                rules_restored = False
+                receiver_removed = False
                 print(
                     json.dumps({"cleanup_error": type(error).__name__}),
                     flush=True,
@@ -506,7 +527,9 @@ async def main_locked(backup_path, journal, recover):
     if backup.get("snapshot_complete") is not True:
         raise ValueError("Incomplete original backup")
     original = rule_index(backup["native_response"])
-    if not original or any(rule.get("enabled") is not False for rule in original.values()):
+    if not original or any(
+        rule.get("enabled") is not False for rule in original.values()
+    ):
         raise RuntimeError("Original backup must contain disarmed local rules")
     if journal.exists() != recover:
         raise RuntimeError("Pending journal requires --recover; no trial writes")
@@ -547,7 +570,11 @@ async def main_locked(backup_path, journal, recover):
             print("Recovery: only a strictly verified temporary rule can be removed.")
         else:
             children = (
-                (await asyncio.wait_for(client.get_child_device_list(all_pages=True), 60))
+                (
+                    await asyncio.wait_for(
+                        client.get_child_device_list(all_pages=True), 60
+                    )
+                )
                 .get_or_raise()
                 .get_children_base_info()
             )
@@ -581,19 +608,37 @@ async def main_locked(backup_path, journal, recover):
                 "original_receivers": sorted(await registered_ids(client)),
             }
             validate_journal(plan, str(host), source, hub_id, original)
-            print("Temporary receiver, at most ONE new rule at a time; no Dreame commands.")
-        print("Alarm must be disarmed. Do not edit Tapo or interrupt power during trial.")
+            print(
+                "Temporary receiver, at most ONE new rule at a time; no Dreame commands."
+            )
+        print(
+            "Alarm must be disarmed. Do not edit Tapo or interrupt power during trial."
+        )
         answer = "RECUPERAR" if recover else "PROBAR"
         if input(f"Type {answer} to authorize writes, or Enter to exit: ") != answer:
             print("Cancelled without writes.")
             return
         await run_trial(
-            client, str(host), source, username, password, original, journal, plan, recover
+            client,
+            str(host),
+            source,
+            username,
+            password,
+            original,
+            journal,
+            plan,
+            recover,
         )
 
 
 async def main():
-    if len(sys.argv) not in (2, 3) or (len(sys.argv) == 3 and sys.argv[2] != "--recover"):
+    # Only the actual LAN trial needs POSIX file locking and signals.
+    # The pure safety tests can import this module on Windows.
+    import fcntl
+
+    if len(sys.argv) not in (2, 3) or (
+        len(sys.argv) == 3 and sys.argv[2] != "--recover"
+    ):
         raise ValueError("Usage: s200b_push_trial.py BACKUP [--recover]")
     backup_path = Path(sys.argv[1])
     journal = backup_path.parent / "s200b-push-trial-pending.json"
