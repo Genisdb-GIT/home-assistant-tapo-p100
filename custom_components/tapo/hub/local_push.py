@@ -228,8 +228,9 @@ class LocalPushManager:
                 len(children) != 1
                 or len(self.device_ids) != 1
                 or children[0].model != "S200B"
-                or children[0].firmware_version != safety.BUTTON_FW
-                or self.hub.firmware_version != safety.HUB_FW
+                # plugp100's device.firmware_version strips Build and Rel.
+                or children[0].device_info.firmware_version != safety.BUTTON_FW
+                or self.hub.device_info.firmware_version != safety.HUB_FW
             ):
                 raise ValueError("S200B requires the tested firmware and one button")
             if self.receiver_id.upper() in {
@@ -329,6 +330,8 @@ class LocalPushManager:
         value = dict(self._discovery)
         if withdrawing:
             value.update(owner="0" * 32, factory_default=True)
+            # A probe during shutdown must not advertise the receiver again.
+            self._responder.devices[self.hub_host] = value
         packet = discovery_reply(
             bytes.fromhex("020000010000000000000000463cb5d3"), value
         )
@@ -351,6 +354,7 @@ class LocalPushManager:
 
     async def _run(self):
         while not self._stop.is_set():
+            initial_check = False
             try:
                 if self._state.get("s200b_provisioning"):
                     raise RuntimeError(
@@ -363,7 +367,10 @@ class LocalPushManager:
                     self._routes = {}
                     self._set_status("connecting")
                     self._last_reconciled = 0
-                elif time.monotonic() - self._last_reconciled >= 30:
+                elif not self._routes or time.monotonic() - self._last_reconciled >= 30:
+                    initial_check = self._experimental_s200b and not self._state.get(
+                        "rules"
+                    )
                     await self._reconcile()
                     self._last_reconciled = time.monotonic()
                     self._set_status("connected")
@@ -379,6 +386,10 @@ class LocalPushManager:
                 _LOGGER.warning(
                     "H100 local push reconciliation failed: %s", type(error).__name__
                 )
+                # A failed first check (e.g. armed alarm) must not silently
+                # turn into provisioning later when conditions change.
+                if initial_check or self._state.get("s200b_provisioning"):
+                    return
             try:
                 await asyncio.wait_for(
                     self._stop.wait(), 5 if not self.available else 15

@@ -1131,3 +1131,109 @@ async def test_s200b_receiver_lost_after_first_write(
     assert len(writes) == 1
     assert native["alarm-rule"] == original["alarm-rule"]
     assert manager._state["s200b_provisioning"] is True
+
+
+@pytest.mark.parametrize("wrong_build", [None, "H100", "S200B"])
+async def test_s200b_start_with_plugp100_devices(hass, monkeypatch, wrong_build):
+    """Use real plugp100 version properties, with no socket or device access."""
+    from plugp100.devices.children.trigger_button import TriggerButtonDevice
+    from plugp100.devices.hub import TapoHub
+    from plugp100.models.device import DeviceInfo
+
+    host = "192.0.2.1"
+    hub = TapoHub(host, 80, MagicMock())
+    button = TriggerButtonDevice(host, 80, MagicMock(), "A" * 40, "C" * 40)
+    monkeypatch.setattr(
+        hub, "get_component", lambda component: SimpleNamespace(children=[button])
+    )
+    for device, model, key, build in (
+        (hub, "H100", "C" * 40, "1.7.10 Build 260725 Rel.042335"),
+        (button, "S200B", "A" * 40, "1.13.0 Build 250226 Rel.134253"),
+    ):
+        info = DeviceInfo(
+            device_id=key,
+            model=model,
+            fw_ver=build + "1" if wrong_build == model else build,
+            hw_id="hw",
+            oem_id="oem",
+            hw_ver="1.0",
+            mac="00:00:00:00:00:00",
+            nickname="",
+            type="test",
+        )
+        device._last_update = SimpleNamespace(device_info=info)
+        assert device.firmware_version == build.split()[0]
+
+    entry = SimpleNamespace(
+        entry_id="buildtest",
+        data={
+            "host": host,
+            "username": "test",
+            "password": "test",
+            "local_push_device_ids": [button.device_id],
+            "local_push_s200b_experimental": True,
+        },
+    )
+    push = LocalPushManager(hass, entry, hub, {button.device_id}, "127.0.0.1", 18080)
+    push._run = AsyncMock()
+    if wrong_build:
+        with pytest.raises(ValueError, match="tested firmware"):
+            await push.async_start()
+        push._run.assert_not_called()
+        assert await push._store.async_load() is None
+        return
+    try:
+        await push.async_start()
+        await hass.async_block_till_done()
+        push._run.assert_awaited_once()
+        assert await push._store.async_load() == {
+            "rules": [],
+            "receiver_id": push.receiver_id,
+        }
+    finally:
+        await push.async_stop()
+
+
+@pytest.mark.parametrize("armed", [True, False])
+async def test_s200b_first_check_after_boot(
+    s200b_manager, s200b_native_simulator, monkeypatch, armed
+):
+    from custom_components.tapo.hub import local_push
+
+    manager = s200b_manager
+    manager._runner = manager._transport = MagicMock()
+    manager._announce = MagicMock()
+    manager._routes = {}
+    manager._set_status("starting")
+    native, _, writes, _ = s200b_native_simulator
+    native["alarm-rule"]["enabled"] = armed
+    monkeypatch.setattr(local_push, "time", SimpleNamespace(monotonic=lambda: 5))
+    manager._stop.wait = AsyncMock(side_effect=manager._stop.set)
+    await manager._run()
+    if armed:
+        assert manager.status == "error"
+        manager._stop.wait.assert_not_awaited()
+        assert not writes
+    else:
+        assert manager.available and len(manager._routes) == 3
+        assert len(writes) == 6
+
+
+def test_withdrawal_does_not_readvertise_on_discovery(manager):
+    from custom_components.tapo.hub.local_receiver import DiscoveryResponder
+
+    manager._transport = MagicMock()
+    manager._responder = DiscoveryResponder()
+    manager._responder.connection_made(manager._transport)
+    manager._discovery = {"owner": "a" * 32, "factory_default": False}
+    manager._responder.devices[manager.hub_host] = manager._discovery
+    manager._announce(withdrawing=True)
+    manager._responder.datagram_received(
+        bytes.fromhex("020000010000000000000000463cb5d3"), (manager.hub_host, 20002)
+    )
+    assert manager._transport.sendto.call_count == 2
+    for call in manager._transport.sendto.call_args_list:
+        assert json.loads(call.args[0][16:])["result"] == {
+            "owner": "0" * 32,
+            "factory_default": True,
+        }
