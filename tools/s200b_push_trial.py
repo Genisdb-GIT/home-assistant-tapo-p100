@@ -78,8 +78,19 @@ def rule_input(rule, receiver_id, enabled, version):
     }
 
 
+def valid_trigger_time(native, action):
+    """The H100 records the last execution time of an enabled rule in place."""
+    value = action.get("trigger_time")
+    # Keep zero mandatory on newly created disabled rules. For enabled rules,
+    # accept only zero or a plausible unsigned 32-bit Unix timestamp in seconds.
+    return type(value) is int and (
+        value == 0
+        or (native.get("enabled") is True and 946684800 <= value <= 4294967295)
+    )
+
+
 def owned(rule, native, receiver_id):
-    """Match the same native ownership fields as the integration."""
+    """Match ownership; allow only the observed runtime timestamp variation."""
     actions = native.get("action_setting_list", [])
     teams = native.get("trigger_team_list", [])
     events = [event for team in teams for event in team.get("event_list", [])]
@@ -100,7 +111,7 @@ def owned(rule, native, receiver_id):
         and native.get("effective_periods") == [PERIOD]
         and actions[0].get("device_id") == receiver_id
         and actions[0].get("type") == 3
-        and actions[0].get("trigger_time") == 0
+        and valid_trigger_time(native, actions[0])
         and actions[0].get("delay_seconds") == 0
         and actions[0].get("future_type") == 0
         and not actions[0].get("action_id")
