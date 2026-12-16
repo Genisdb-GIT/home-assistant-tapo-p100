@@ -16,7 +16,12 @@ import sys
 
 import aiohttp
 from aiohttp import web
-from local_receiver import DiscoveryResponder, VirtualReceiver, auth_hash, discovery_reply
+from local_receiver import (
+    DiscoveryResponder,
+    VirtualReceiver,
+    auth_hash,
+    discovery_reply,
+)
 from plugp100.api.requests.tapo_request import TapoRequest
 from plugp100.common.credentials import AuthCredential
 from plugp100.devices.factory import DeviceConnectConfiguration, connect
@@ -215,7 +220,10 @@ async def trial(client, host, source, username, password, selected, original, jo
             raise RuntimeError("Original rules changed before registration")
         await runner.setup()
         await web.TCPSite(runner, source, 18080).start()
-        transport, responder = await asyncio.get_running_loop().create_datagram_endpoint(
+        (
+            transport,
+            responder,
+        ) = await asyncio.get_running_loop().create_datagram_endpoint(
             DiscoveryResponder, local_addr=(source, 20002)
         )
         responder.devices[host] = discovery
@@ -249,7 +257,10 @@ async def trial(client, host, source, username, password, selected, original, jo
             current = await snapshot(client)
             check_original(current, original, rules)
             native = current.get(rule["id"], {})
-            if not owned(rule, native, receiver_id) or native.get("enabled") is not False:
+            if (
+                not owned(rule, native, receiver_id)
+                or native.get("enabled") is not False
+            ):
                 raise RuntimeError("Disabled trial rule ownership not verified")
             await query(
                 client,
@@ -259,7 +270,10 @@ async def trial(client, host, source, username, password, selected, original, jo
             current = await snapshot(client)
             check_original(current, original, rules)
             native = current.get(rule["id"], {})
-            if not owned(rule, native, receiver_id) or native.get("enabled") is not True:
+            if (
+                not owned(rule, native, receiver_id)
+                or native.get("enabled") is not True
+            ):
                 raise RuntimeError("Active trial rule ownership not verified")
         current = await snapshot(client)
         check_original(current, original, rules)
@@ -356,8 +370,10 @@ async def main():
         hub = await asyncio.wait_for(connect(cfg, session), 30)
         client = hub.client
         children = (
-            await asyncio.wait_for(client.get_child_device_list(all_pages=True), 60)
-        ).get_or_raise().get_children_base_info()
+            (await asyncio.wait_for(client.get_child_device_list(all_pages=True), 60))
+            .get_or_raise()
+            .get_children_base_info()
+        )
         matches = [
             child
             for child in children
@@ -388,7 +404,9 @@ async def main():
             raise RuntimeError("Test button already used by native rules")
         source = check_ports(str(host))
         print("Temporary receiver and 3 new local rules; no Dreame commands.")
-        print("Alarm must be disarmed. Do not edit Tapo or interrupt power during trial.")
+        print(
+            "Alarm must be disarmed. Do not edit Tapo or interrupt power during trial."
+        )
         if input("Type PROBAR to authorize writes, or Enter to exit: ") != "PROBAR":
             print("Cancelled without writes.")
             return
@@ -401,5 +419,7 @@ if __name__ == "__main__":
     try:
         asyncio.run(main())
     except Exception as error:
-        print(json.dumps({"error_type": type(error).__name__, "trial_completed": False}))
+        print(
+            json.dumps({"error_type": type(error).__name__, "trial_completed": False})
+        )
         raise SystemExit(1) from None
