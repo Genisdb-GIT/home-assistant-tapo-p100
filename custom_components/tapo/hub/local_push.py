@@ -194,6 +194,8 @@ class LocalPushManager:
         self._state = await self._store.async_load() or {}
         self._state.setdefault("receiver_id", secrets.token_hex(20).upper())
         self._state.setdefault("rules", [])
+        if self._state.get("s200b_managed") and not self._experimental_s200b:
+            raise RuntimeError("S200B ownership requires manual removal before changing selection")
         if self._experimental_s200b:
             children = [
                 child
@@ -413,6 +415,10 @@ class LocalPushManager:
             ]
             and actions[0].get("device_id") == self.receiver_id
             and actions[0].get("type") == 3
+            and (
+                not self._experimental_s200b
+                or self._valid_s200b_trigger_time(native, actions[0])
+            )
             and actions[0].get("delay_seconds") == 0
             and actions[0].get("future_type") == 0
             and not actions[0].get("action_id")
@@ -421,6 +427,14 @@ class LocalPushManager:
             and events[0].get("device_id") == rule["device_id"]
             and events[0].get("event_id") == expected_event
             and events[0].get("param_list") == predicates
+        )
+
+    @staticmethod
+    def _valid_s200b_trigger_time(native, action):
+        value = action.get("trigger_time")
+        return type(value) is int and (
+            value == 0
+            or (native.get("enabled") is True and 946684800 <= value <= 4294967295)
         )
 
     async def _native_rules(self):
@@ -466,6 +480,8 @@ class LocalPushManager:
             raise
 
     async def _async_reconcile_rules(self):
+        if self._state.get("s200b_managed") and not self._experimental_s200b:
+            raise RuntimeError("S200B ownership requires manual removal before changing selection")
         if self._experimental_s200b:
             await self._async_reconcile_s200b()
             return
@@ -569,6 +585,8 @@ class LocalPushManager:
             self._routes = {r["id"][-5:]: r for r in rules}
             return
 
+        if any(rule.get("enabled") is not False for rule in native.values()):
+            raise RuntimeError("Disarm original local rules before S200B provisioning")
         # No existing rules may involve the source or the virtual receiver.
         for rule in native.values():
             sources = [
@@ -598,6 +616,7 @@ class LocalPushManager:
         # Persist an interruption latch before the first write. Neither restart
         # nor unload may automatically repair/delete a partially provisioned set.
         self._state["rules"] = planned
+        self._state["s200b_managed"] = True
         self._state["s200b_provisioning"] = True
         await self._store.async_save(deepcopy(self._state))
         for rule in planned:
@@ -719,6 +738,7 @@ class LocalPushManager:
         try:
             if (
                 not self._experimental_s200b
+                and not self._state.get("s200b_managed")
                 and not self._state.get("s200b_provisioning")
                 and self._state.get("rules")
                 and self._session
