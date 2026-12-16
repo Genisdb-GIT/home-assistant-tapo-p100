@@ -5,6 +5,7 @@ Never run while relying on the hub as an armed security system.
 """
 
 import asyncio
+import fcntl
 import getpass
 import hashlib
 import ipaddress
@@ -12,6 +13,7 @@ import json
 import os
 from pathlib import Path
 import secrets
+import signal
 import sys
 
 import aiohttp
@@ -105,17 +107,26 @@ def owned(rule, native, receiver_id):
 
 
 async def query(client, method, params):
-    return (
-        await asyncio.wait_for(
-            client.execute_raw_request(
-                TapoRequest(
-                    "debug_nbus",
-                    {"obj": "action_manager", "method": method, "params": params},
-                )
-            ),
-            30,
+    """Allow only the four known operations; never retry mutations on the wire."""
+    if method not in {"debug", "get_local_device_list", "update_rule", "delete_rule"}:
+        raise ValueError("Unexpected action manager operation")
+    if method == "debug" and params != {"method": "rule_content", "index": 0}:
+        raise ValueError("Unexpected debug operation")
+    write = method in {"update_rule", "delete_rule"}
+    request = TapoRequest(
+        "debug_nbus", {"obj": "action_manager", "method": method, "params": params}
+    )
+    try:
+        # Public protocol property in the pinned plugp100 6.0.2.
+        response = await asyncio.wait_for(
+            client.protocol.send_request(request, retry=0 if write else 1), 30
         )
-    ).get_or_raise()
+        return response.get_or_raise().result
+    except BaseException:
+        # An interrupted KLAP exchange can leave the sequence/session stale.
+        # close() resets it without closing our externally owned HTTP session.
+        await client.close()
+        raise
 
 
 async def snapshot(client):
@@ -124,15 +135,153 @@ async def snapshot(client):
     )
 
 
-async def registered(client, receiver_id):
+async def registered_ids(client):
     result = await query(client, "get_local_device_list", {})
     devices = result.get("device_list")
     if not isinstance(devices, list):
         raise ValueError("Receiver registration list unavailable")
-    return any(
-        (item.get("device_id") if isinstance(item, dict) else item) == receiver_id
-        for item in devices
-    )
+    ids = [
+        item.get("device_id") if isinstance(item, dict) else item for item in devices
+    ]
+    if any(not isinstance(item, str) or not item for item in ids):
+        raise ValueError("Malformed receiver registration")
+    if len(set(ids)) != len(ids):
+        raise ValueError("Duplicate receiver registration")
+    return set(ids)
+
+
+def check_receivers(current, original, receiver_id):
+    if current - {receiver_id} != original:
+        raise RuntimeError("Unrelated receiver registrations changed")
+
+
+def backup_digest(original):
+    return hashlib.sha256(
+        json.dumps(original, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+
+
+def validate_plan(rules, original, receiver_id):
+    if (
+        not isinstance(receiver_id, str)
+        or len(receiver_id) != 40
+        or any(c not in "0123456789ABCDEF" for c in receiver_id)
+        or not isinstance(rules, list)
+        or len(rules) != len(GESTURES)
+    ):
+        raise ValueError("Invalid trial journal")
+    tokens = {identifier[-5:] for identifier in original}
+    gestures = set()
+    devices = set()
+    for rule in rules:
+        identifier = rule["id"]
+        gesture = rule["gesture"]
+        device_id = rule["device_id"]
+        if (
+            not isinstance(identifier, str)
+            or len(identifier) != 8
+            or not identifier.startswith("H")
+            or any(c not in "0123456789abcdef" for c in identifier[1:])
+            or identifier[-5:] in tokens
+            or gesture not in GESTURES
+            or gesture in gestures
+            or not isinstance(device_id, str)
+            or len(device_id) != 40
+            or any(c not in "0123456789abcdefABCDEF" for c in device_id)
+            or device_id == receiver_id
+        ):
+            raise ValueError("Invalid or conflicting trial rule")
+        tokens.add(identifier[-5:])
+        gestures.add(gesture)
+        devices.add(device_id)
+    if len(devices) != 1:
+        raise ValueError("Trial must target exactly one button")
+
+
+def sync_directory(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def write_journal(path, data):
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w") as stream:
+        json.dump(data, stream, indent=2)
+        stream.flush()
+        os.fsync(stream.fileno())
+    sync_directory(path.parent)
+
+
+async def guarded_mutation(client, original, rule, receiver_id, method):
+    """One write, strictly scoped to an owned ID; reconcile uncertain replies."""
+    validate_id = rule["id"]
+    if validate_id in original:
+        raise RuntimeError("Refusing to modify an original rule")
+    before = await snapshot(client)
+    # This trial uses at most one temporary rule at any time.
+    check_original(before, original, [rule])
+    native = before.get(validate_id)
+    if method == "create":
+        if native is not None:
+            raise RuntimeError("Trial ID already exists")
+        params = rule_input(rule, receiver_id, False, 1)
+        operation = "update_rule"
+        enabled = False
+    elif method in {"enable", "delete"}:
+        if native is None or not owned(rule, native, receiver_id):
+            raise RuntimeError("Trial rule ownership not verified")
+        if method == "enable":
+            if native.get("enabled") is not False or type(native.get("version")) is not int:
+                raise RuntimeError("Unexpected disabled trial state")
+            params = rule_input(rule, receiver_id, True, native["version"] + 1)
+            operation = "update_rule"
+            enabled = True
+        else:
+            params = {"delete_list": [{"id": validate_id}]}
+            operation = "delete_rule"
+            enabled = None
+    else:
+        raise ValueError("Unknown mutation")
+    try:
+        await query(client, operation, params)
+    except Exception as error:
+        print(
+            json.dumps({"uncertain_write": method, "error_type": type(error).__name__}),
+            flush=True,
+        )
+    # A missing response does not imply a failed write. Read back once and
+    # never send the same write again automatically.
+    after = await snapshot(client)
+    check_original(after, original, [rule])
+    current = after.get(validate_id)
+    if method == "delete":
+        if current is not None:
+            raise RuntimeError("Trial rule deletion not verified")
+    elif (
+        current is None
+        or not owned(rule, current, receiver_id)
+        or current.get("enabled") is not enabled
+    ):
+        raise RuntimeError("Trial rule write not verified")
+    return after
+
+
+async def cleanup_rules(client, original, rules, receiver_id):
+    """Remove at most the single verified trial rule, never restore by overwrite."""
+    current = await snapshot(client)
+    check_original(current, original, rules)
+    present = [rule for rule in rules if rule["id"] in current]
+    if len(present) > 1:
+        raise RuntimeError("Unexpected number of trial rules")
+    if present:
+        rule = present[0]
+        if not owned(rule, current[rule["id"]], receiver_id):
+            raise RuntimeError("Unverified trial rule retained")
+        await guarded_mutation(client, original, rule, receiver_id, "delete")
+    return await snapshot(client) == original
 
 
 def check_original(current, original, rules):
