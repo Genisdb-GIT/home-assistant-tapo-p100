@@ -31,7 +31,13 @@ def manager(monkeypatch):
     value = LocalPushManager(
         hass,
         entry,
-        SimpleNamespace(model="H100"),
+        SimpleNamespace(
+            model="H100",
+            children=[
+                SimpleNamespace(model="S200D", device_id="A" * 40),
+                SimpleNamespace(model="S200D", device_id="B" * 40),
+            ],
+        ),
         {"A" * 40, "B" * 40},
         "127.0.0.1",
         18080,
@@ -777,3 +783,457 @@ async def test_management_connection_preserves_hub_port(
     assert configured._client is client
     # Discovery announcements and the incoming peer filter use an IP, never IP:port.
     assert configured.hub_host == "192.0.2.1"
+
+
+@pytest.mark.parametrize(
+    ("experimental", "selection", "expected"),
+    [
+        (False, None, set()),
+        (True, None, set()),
+        (True, [], set()),
+        (True, ["B" * 40], {"B" * 40}),
+        (False, ["B" * 40], set()),
+    ],
+)
+async def test_h100_s200b_is_fail_closed_without_explicit_selection(
+    hass, monkeypatch, experimental, selection, expected
+):
+    """No S200B event-log polling, even when experimental support is disabled."""
+    from custom_components.tapo.hub.hass_tapo_hub import HassTapoHub
+    from custom_components.tapo.hub.local_push import CONF_LOCAL_PUSH_S200B_EXPERIMENTAL
+
+    child = SimpleNamespace(model="S200B", device_id="B" * 40)
+    hub = SimpleNamespace(model="H100", children=[child])
+    data = {
+        "host": "192.0.2.1",
+        "username": "user",
+        "password": "test-secret",
+        CONF_LOCAL_PUSH_S200B_EXPERIMENTAL: experimental,
+    }
+    if selection is not None:
+        data["local_push_device_ids"] = selection
+    entry = SimpleNamespace(entry_id="test", data=data, async_on_unload=MagicMock())
+    coordinator = SimpleNamespace(device=child)
+    hass.data["tapo"] = {"test": SimpleNamespace(local_push=None)}
+    push = MagicMock()
+    push.async_start = AsyncMock()
+    factory = MagicMock(return_value=push)
+    monkeypatch.setattr(
+        "custom_components.tapo.hub.hass_tapo_hub.LocalPushManager", factory
+    )
+    source_ip = AsyncMock(return_value="127.0.0.1")
+    monkeypatch.setattr(
+        "custom_components.tapo.hub.hass_tapo_hub.async_get_source_ip", source_ip
+    )
+    await HassTapoHub(entry, hub)._async_setup_local_push(hass, [coordinator])
+    assert coordinator._local_push_managed
+    assert coordinator._local_push_selected is bool(expected)
+    if expected:
+        assert factory.call_args.args[3] == expected
+        push.async_start.assert_awaited_once()
+    else:
+        factory.assert_not_called()
+        source_ip.assert_not_called()
+        assert coordinator._local_push is None
+
+
+def test_s200b_does_not_inherit_unverified_s200d_angle_mapping(manager):
+    """S200B native rotation is retained, but its physical degrees are unknown."""
+    manager.device_models = {"A" * 40: "S200B", "B" * 40: "S200D"}
+    manager.legacy_degrees = True
+    manager._on_action(
+        {
+            "method": "increase_brightness",
+            "params": {"delta": 17},
+            "action_dedup_id": "LC6abcdef6135TRG011234567",
+        }
+    )
+    first = manager.hass.bus.async_fire.call_args.args[1]
+    assert first["signed_amount"] == 17
+    assert first["degrees"] is None
+    manager._on_action(
+        {
+            "method": "decrease_brightness",
+            "params": {"delta": 17},
+            "action_dedup_id": "LC6abcdea7182TRG011234567",
+        }
+    )
+    second = manager.hass.bus.async_fire.call_args.args[1]
+    assert second["signed_amount"] == -17
+    assert second["degrees"] == -60
+
+
+@pytest.fixture
+def s200b_manager(manager):
+    manager.device_ids = {"A" * 40}
+    manager.device_models = {"A" * 40: "S200B"}
+    manager.hub.device_id = "C" * 40
+    manager._store.async_load = AsyncMock(
+        side_effect=lambda: deepcopy(manager._store.async_save.call_args.args[0])
+    )
+    manager._registered = AsyncMock(return_value=True)
+    manager._client = MagicMock()
+    manager._client.execute_raw_request = AsyncMock()
+    manager._client.execute_raw_request.return_value = MagicMock()
+    manager._client.execute_raw_request.return_value.get_or_raise.return_value = {
+        "device_id": manager.hub.device_id,
+        "model": "H100",
+        "fw_ver": "1.7.10 Build 260725 Rel.042335",
+    }
+    manager._client.get_child_device_list = AsyncMock(return_value=MagicMock())
+    manager._client.get_child_device_list.return_value.get_or_raise.return_value = (
+        SimpleNamespace(
+            sum=1,
+            start_index=0,
+            child_device_list=[
+                {
+                    "device_id": "A" * 40,
+                    "model": "S200B",
+                    "fw_ver": "1.13.0 Build 250226 Rel.134253",
+                    "parent_device_id": manager.hub.device_id,
+                }
+            ],
+        )
+    )
+
+    return manager
+
+
+@pytest.fixture
+def s200b_native_simulator(s200b_manager):
+    manager = s200b_manager
+    fixtures = json.loads((FIXTURES / "h100_native_rules.json").read_text())
+    original = {"alarm-rule": {"id": "alarm-rule", "enabled": False, "version": 4}}
+    native = deepcopy(original)
+    writes = []
+
+    async def query(obj, method, params):
+        assert obj == "action_manager"
+        if method == "debug":
+            return {
+                "sum": len(native),
+                "rule_content_list": deepcopy(list(native.values())),
+            }
+        assert method == "update_rule"
+        identifier = params["smartPk"]["id"]
+        assert identifier not in original
+        saved = manager._store.async_save.call_args.args[0]
+        assert saved["s200b_provisioning"] is True
+        rule = next(r for r in saved["rules"] if r["id"] == identifier)
+        index = {"single_click": 0, "positive": 1, "negative": 2}[rule["gesture"]]
+        value = deepcopy(fixtures[index])
+        value.update(
+            id=identifier, version=params["version"], enabled=params["enabled"]
+        )
+        value["trigger_team_list"][0]["event_list"][0]["device_id"] = rule["device_id"]
+        native[identifier] = value
+        writes.append(deepcopy(params))
+        return {}
+
+    manager._query = AsyncMock(side_effect=query)
+    return native, original, writes, query
+
+
+async def test_s200b_provisions_three_rules_once_and_restart_is_read_only(
+    s200b_manager, s200b_native_simulator
+):
+    manager = s200b_manager
+    native, original, writes, _ = s200b_native_simulator
+    await manager._reconcile()
+    assert len(writes) == 6
+    assert len(manager.rule_ids) == 3
+    assert manager._state["s200b_provisioning"] is False
+    assert manager._state["s200b_managed"] is True
+    assert manager._state["s200b_hub_id"] == manager.hub.device_id
+    assert manager._state["s200b_original_rules"] == original
+    assert native["alarm-rule"] == original["alarm-rule"]
+    for identifier in manager.rule_ids:
+        native[identifier]["action_setting_list"][0]["trigger_time"] = 1797427425
+    # The user may arm the alarm after provisioning.
+    native["alarm-rule"]["enabled"] = True
+    await manager._reconcile()
+    assert len(writes) == 6
+    assert len(manager._routes) == 3
+    # Reconnect must not recreate a missing rule.
+    del native[manager.rule_ids[0]]
+    with pytest.raises(RuntimeError, match="missing or changed"):
+        await manager._reconcile()
+    assert len(writes) == 6
+    assert manager._routes == {}
+
+
+async def test_s200b_interrupted_write_never_retries_or_deletes_on_unload(
+    s200b_manager, s200b_native_simulator
+):
+    manager = s200b_manager
+    native, original, writes, query = s200b_native_simulator
+
+    async def interrupted(obj, method, params):
+        result = await query(obj, method, params)
+        if method == "update_rule":
+            raise TimeoutError
+        return result
+
+    manager._query = AsyncMock(side_effect=interrupted)
+    with pytest.raises(TimeoutError):
+        await manager._reconcile()
+    assert manager._state["s200b_provisioning"] is True
+    with pytest.raises(RuntimeError, match="manual review"):
+        await manager._reconcile()
+    manager._session = MagicMock(closed=False)
+    manager._session.close = AsyncMock()
+    await manager.async_stop()
+    assert len(writes) == 1
+    assert native["alarm-rule"] == original["alarm-rule"]
+
+
+async def test_s200b_unrelated_rule_change_stops_provisioning(
+    s200b_manager, s200b_native_simulator
+):
+    manager = s200b_manager
+    native, _, writes, query = s200b_native_simulator
+
+    async def altered(obj, method, params):
+        result = await query(obj, method, params)
+        if method == "update_rule":
+            native["alarm-rule"]["enabled"] = True
+        return result
+
+    manager._query = AsyncMock(side_effect=altered)
+    with pytest.raises(RuntimeError, match="could not be verified"):
+        await manager._reconcile()
+    assert len(writes) == 1
+    assert manager._state["s200b_provisioning"] is True
+
+
+async def test_s200b_armed_alarm_blocks_initial_provisioning(
+    s200b_manager, s200b_native_simulator
+):
+    native, _, writes, _ = s200b_native_simulator
+    native["alarm-rule"]["enabled"] = True
+    with pytest.raises(RuntimeError, match="Disarm"):
+        await s200b_manager._reconcile()
+    assert writes == []
+
+
+async def test_s200b_ownership_cannot_be_reused_by_s200d(s200b_manager):
+    manager = s200b_manager
+    manager._state["s200b_managed"] = True
+    manager.device_models = {"A" * 40: "S200D"}
+    manager._query = AsyncMock()
+    with pytest.raises(RuntimeError, match="manual removal"):
+        await manager._reconcile()
+    manager._query.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        {"rule_content_list": []},
+        {"sum": True, "rule_content_list": [{"id": "alarm"}]},
+        {"sum": 2, "rule_content_list": [{"id": "alarm"}, {"id": "alarm"}]},
+    ],
+)
+async def test_native_snapshot_rejects_missing_count_or_duplicate_ids(
+    manager, response
+):
+    manager._query = AsyncMock(return_value=response)
+    with pytest.raises(RuntimeError):
+        await manager._native_rules()
+
+
+@pytest.mark.parametrize(
+    "fault", ["empty_plan", "lost_marker", "missing_baseline", "changed_hub"]
+)
+async def test_s200b_damaged_store_never_reprovisions(
+    s200b_manager, s200b_native_simulator, fault
+):
+    manager = s200b_manager
+    native, original, writes, _ = s200b_native_simulator
+    await manager._reconcile()
+    native.clear()
+    native.update(original)
+    if fault == "empty_plan":
+        manager._state["rules"] = []
+    elif fault == "lost_marker":
+        del manager._state["s200b_managed"]
+    elif fault == "missing_baseline":
+        del manager._state["s200b_original_rules"]
+    else:
+        manager.hub.device_id = "D" * 40
+    with pytest.raises((RuntimeError, KeyError)):
+        await manager._reconcile()
+    assert len(writes) == 6
+    assert not manager._routes
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "store",
+        "receiver",
+        "endpoint",
+        "empty_snapshot",
+        "bad_reply",
+        "version",
+        "bool_to_int",
+    ],
+)
+async def test_s200b_guarded_provisioning(s200b_manager, s200b_native_simulator, fault):
+    manager = s200b_manager
+    native, _, writes, query = s200b_native_simulator
+    if fault == "store":
+        manager._store.async_load = AsyncMock(return_value=None)
+    elif fault == "receiver":
+        manager._registered.return_value = False
+    elif fault == "endpoint":
+        manager._client.execute_raw_request.return_value.get_or_raise.return_value[
+            "device_id"
+        ] = "D" * 40
+    elif fault == "empty_snapshot":
+        native.clear()
+    else:
+
+        async def changed(obj, method, params):
+            result = await query(obj, method, params)
+            if method == "update_rule":
+                if fault == "bad_reply":
+                    return {"error_code": -1}
+                if fault == "version":
+                    native[params["smartPk"]["id"]]["version"] = 3
+                else:
+                    native["alarm-rule"]["enabled"] = 0
+            return result
+
+        manager._query = AsyncMock(side_effect=changed)
+    for _ in range(2):
+        with pytest.raises(RuntimeError):
+            await manager._reconcile()
+    assert len(writes) == int(fault in {"bad_reply", "version", "bool_to_int"})
+    assert not manager._routes
+
+
+@pytest.mark.parametrize("devices", [None, ["F" * 40, "f" * 40], [{}, "F" * 40]])
+async def test_s200b_ambiguous_receiver_list(manager, devices):
+    manager._query = AsyncMock(return_value={"device_list": devices})
+    with pytest.raises(RuntimeError):
+        await manager._registered()
+
+
+async def test_s200b_receiver_lost_after_first_write(
+    s200b_manager, s200b_native_simulator
+):
+    manager = s200b_manager
+    native, original, writes, _ = s200b_native_simulator
+    manager._registered.side_effect = [True, False]
+    with pytest.raises(RuntimeError, match="Receiver"):
+        await manager._reconcile()
+    assert len(writes) == 1
+    assert native["alarm-rule"] == original["alarm-rule"]
+    assert manager._state["s200b_provisioning"] is True
+
+
+@pytest.mark.parametrize("wrong_build", [None, "H100", "S200B"])
+async def test_s200b_start_with_plugp100_devices(hass, monkeypatch, wrong_build):
+    """Use real plugp100 version properties, with no socket or device access."""
+    from plugp100.devices.children.trigger_button import TriggerButtonDevice
+    from plugp100.devices.hub import TapoHub
+    from plugp100.models.device import DeviceInfo
+
+    host = "192.0.2.1"
+    hub = TapoHub(host, 80, MagicMock())
+    button = TriggerButtonDevice(host, 80, MagicMock(), "A" * 40, "C" * 40)
+    monkeypatch.setattr(
+        hub, "get_component", lambda component: SimpleNamespace(children=[button])
+    )
+    for device, model, key, build in (
+        (hub, "H100", "C" * 40, "1.7.10 Build 260725 Rel.042335"),
+        (button, "S200B", "A" * 40, "1.13.0 Build 250226 Rel.134253"),
+    ):
+        info = DeviceInfo(
+            device_id=key,
+            model=model,
+            fw_ver=build + "1" if wrong_build == model else build,
+            hw_id="hw",
+            oem_id="oem",
+            hw_ver="1.0",
+            mac="00:00:00:00:00:00",
+            nickname="",
+            type="test",
+        )
+        device._last_update = SimpleNamespace(device_info=info)
+        assert device.firmware_version == build.split()[0]
+
+    entry = SimpleNamespace(
+        entry_id="buildtest",
+        data={
+            "host": host,
+            "username": "test",
+            "password": "test",
+            "local_push_device_ids": [button.device_id],
+            "local_push_s200b_experimental": True,
+        },
+    )
+    push = LocalPushManager(hass, entry, hub, {button.device_id}, "127.0.0.1", 18080)
+    push._run = AsyncMock()
+    if wrong_build:
+        with pytest.raises(ValueError, match="tested firmware"):
+            await push.async_start()
+        push._run.assert_not_called()
+        assert await push._store.async_load() is None
+        return
+    try:
+        await push.async_start()
+        await hass.async_block_till_done()
+        push._run.assert_awaited_once()
+        assert await push._store.async_load() == {
+            "rules": [],
+            "receiver_id": push.receiver_id,
+        }
+    finally:
+        await push.async_stop()
+
+
+@pytest.mark.parametrize("armed", [True, False])
+async def test_s200b_first_check_after_boot(
+    s200b_manager, s200b_native_simulator, monkeypatch, armed
+):
+    from custom_components.tapo.hub import local_push
+
+    manager = s200b_manager
+    manager._runner = manager._transport = MagicMock()
+    manager._announce = MagicMock()
+    manager._routes = {}
+    manager._set_status("starting")
+    native, _, writes, _ = s200b_native_simulator
+    native["alarm-rule"]["enabled"] = armed
+    monkeypatch.setattr(local_push, "time", SimpleNamespace(monotonic=lambda: 5))
+    manager._stop.wait = AsyncMock(side_effect=manager._stop.set)
+    await manager._run()
+    if armed:
+        assert manager.status == "error"
+        manager._stop.wait.assert_not_awaited()
+        assert not writes
+    else:
+        assert manager.available and len(manager._routes) == 3
+        assert len(writes) == 6
+
+
+def test_withdrawal_does_not_readvertise_on_discovery(manager):
+    from custom_components.tapo.hub.local_receiver import DiscoveryResponder
+
+    manager._transport = MagicMock()
+    manager._responder = DiscoveryResponder()
+    manager._responder.connection_made(manager._transport)
+    manager._discovery = {"owner": "a" * 32, "factory_default": False}
+    manager._responder.devices[manager.hub_host] = manager._discovery
+    manager._announce(withdrawing=True)
+    manager._responder.datagram_received(
+        bytes.fromhex("020000010000000000000000463cb5d3"), (manager.hub_host, 20002)
+    )
+    assert manager._transport.sendto.call_count == 2
+    for call in manager._transport.sendto.call_args_list:
+        assert json.loads(call.args[0][16:])["result"] == {
+            "owner": "0" * 32,
+            "factory_default": True,
+        }

@@ -38,6 +38,7 @@ from custom_components.tapo.hub.local_push import (
     CONF_LOCAL_PUSH_HOST,
     CONF_LOCAL_PUSH_LEGACY_DEGREES,
     CONF_LOCAL_PUSH_PORT,
+    CONF_LOCAL_PUSH_S200B_EXPERIMENTAL,
     DEFAULT_LOCAL_PUSH_PORT,
     async_validate_push,
 )
@@ -108,7 +109,12 @@ def push_schema(data, choices):
             vol.Optional(
                 CONF_LOCAL_PUSH_DEVICES,
                 default=data.get(
-                    CONF_LOCAL_PUSH_DEVICES, [choice["value"] for choice in choices]
+                    CONF_LOCAL_PUSH_DEVICES,
+                    [
+                        choice["value"]
+                        for choice in choices
+                        if choice["label"].endswith(" (S200D)")
+                    ],
                 ),
             ): selector.SelectSelector(
                 selector.SelectSelectorConfig(options=choices, multiple=True)
@@ -121,6 +127,10 @@ def push_schema(data, choices):
                 CONF_LOCAL_PUSH_HOST, default=data.get(CONF_LOCAL_PUSH_HOST, "")
             ): str,
             vol.Optional(
+                CONF_LOCAL_PUSH_S200B_EXPERIMENTAL,
+                default=data.get(CONF_LOCAL_PUSH_S200B_EXPERIMENTAL, False),
+            ): bool,
+            vol.Optional(
                 CONF_LOCAL_PUSH_LEGACY_DEGREES,
                 default=data.get(CONF_LOCAL_PUSH_LEGACY_DEGREES, False),
             ): bool,
@@ -128,11 +138,11 @@ def push_schema(data, choices):
     )
 
 
-def push_choices(device):
+def push_choices(device, include_s200b=False):
     return [
-        {"value": child.device_id, "label": child.nickname}
+        {"value": child.device_id, "label": f"{child.nickname} ({child.model})"}
         for child in device.children
-        if child.model == "S200D"
+        if child.model == "S200D" or (include_s200b and child.model == "S200B")
     ]
 
 
@@ -451,10 +461,16 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
             )
         if data.device.model != "H100":
             return None
+        allow_s200b = self.config_entry.data.get(
+            CONF_LOCAL_PUSH_S200B_EXPERIMENTAL, False
+        )
         choices = [
-            {"value": c.device.device_id, "label": c.device.nickname}
+            {
+                "value": c.device.device_id,
+                "label": f"{c.device.nickname} ({c.device.model})",
+            }
             for c in data.child_coordinators
-            if c.device.model == "S200D"
+            if c.device.model == "S200D" or (allow_s200b and c.device.model == "S200B")
         ]
         available = {choice["value"] for choice in choices}
         choices.extend(

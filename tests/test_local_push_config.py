@@ -206,3 +206,64 @@ async def test_validation_routes_to_hub_ip_without_management_port(hass, hub_add
             == {}
         )
     source_ip.assert_awaited_once_with(hass, target_ip="192.0.2.1")
+
+
+def test_s200b_is_never_auto_selected_by_experimental_toggle():
+    """An explicit second Configure step is required before S200B hub writes."""
+    from custom_components.tapo.config_flow import push_choices, push_schema
+    from custom_components.tapo.hub.local_push import (
+        CONF_LOCAL_PUSH_S200B_EXPERIMENTAL,
+    )
+
+    knob_b = "B" * 40
+    knob_d = "D" * 40
+    hub = SimpleNamespace(
+        children=[
+            SimpleNamespace(model="S200B", device_id=knob_b, nickname="Robot"),
+            SimpleNamespace(model="S200D", device_id=knob_d, nickname="Dimmer"),
+        ]
+    )
+    assert [c["value"] for c in push_choices(hub)] == [knob_d]
+    choices = push_choices(hub, include_s200b=True)
+    assert {c["value"] for c in choices} == {knob_b, knob_d}
+    data = {CONF_LOCAL_PUSH_S200B_EXPERIMENTAL: True}
+    defaults = push_schema(data, choices)({})
+    assert defaults[CONF_LOCAL_PUSH_S200B_EXPERIMENTAL] is True
+    assert defaults["local_push_device_ids"] == [knob_d]
+
+
+async def test_s200b_is_not_selected_during_initial_setup(hass):
+    """The first setup step must not create rules for a solitary S200B."""
+    from custom_components.tapo.hub.local_push import (
+        CONF_LOCAL_PUSH_S200B_EXPERIMENTAL,
+    )
+
+    knob_b = "B" * 40
+    device = SimpleNamespace(
+        model="H100",
+        nickname="Test hub",
+        host=DATA["host"],
+        mac="AA:BB:CC:DD:EE:FE",
+        children=[SimpleNamespace(model="S200B", device_id=knob_b, nickname="Robot")],
+    )
+    with (
+        patch.object(
+            TapoConfigFlow, "_async_get_device", AsyncMock(return_value=device)
+        ),
+        patch("custom_components.tapo.async_setup_entry", AsyncMock(return_value=True)),
+        patch(
+            "custom_components.tapo.config_flow.async_validate_push",
+            AsyncMock(return_value={}),
+        ),
+    ):
+        result = await hass.config_entries.flow.async_init(
+            DOMAIN, context={"source": config_entries.SOURCE_USER}, data=DATA
+        )
+        assert result["step_id"] == "local_push"
+        assert result["data_schema"]({})["local_push_device_ids"] == []
+        final = await hass.config_entries.flow.async_configure(
+            result["flow_id"], {CONF_LOCAL_PUSH_S200B_EXPERIMENTAL: True}
+        )
+        assert final["type"] == "create_entry"
+        assert final["data"][CONF_LOCAL_PUSH_S200B_EXPERIMENTAL] is True
+        assert final["data"].get("local_push_device_ids", []) == []

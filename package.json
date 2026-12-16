@@ -1,0 +1,7 @@
+{
+  "name": "home-assistant-tapo-p100-local-tests",
+  "private": true,
+  "scripts": {
+    "test": "node script/test-local.cjs"
+  }
+}
